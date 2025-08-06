@@ -2,6 +2,7 @@ openai-agents
 firecrawl-py
 psycopg2-binary
 python-dotenv
+google-genai
 asyncio
 pydantic
 fastapi
