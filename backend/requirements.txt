@@ -1,0 +1,10 @@
+openai-agents
+firecrawl-py
+psycopg2-binary
+python-dotenv
+asyncio
+pydantic
+fastapi
+uvicorn
+aiohttp
+mcp

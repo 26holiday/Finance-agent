@@ -1,0 +1,20 @@
+# Ignore node_modules for frontend projects
+node_modules/
+
+# Ignore Python virtual environments
+venv/
+.venv/
+
+# Ignore all database files ending with .db
+*.db
+
+# Ignore Python cache
+__pycache__/
+
+# Ignore environment files
+.env
+
+# Ignore log files
+*.log
+
+.next/
