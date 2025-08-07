@@ -1,43 +1,44 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
-import { Send, Bot, User, Loader2, MessageCircle, ArrowDown, Settings } from 'lucide-react';
+import { Send, Bot, User, Loader2, MessageCircle, ArrowDown, Settings, ChevronDown, ChevronRight, Terminal, Activity, Database, Search } from 'lucide-react';
 import { fetchEventSource } from '@microsoft/fetch-event-source';
 import { ToolCallDisplay, EnhancedMessageDisplay, ParallelAgentDisplay } from './tool-display';
-import { 
-  Message, StreamEvent, 
-  LogEvent, AgentStream, 
-  ToolInfoEvent, ContentDeltaEvent, 
-  FinalResponseEvent, AgentCompleteEvent, 
-  AgentStartEvent, ToolStartEvent, 
-  ToolCompleteEvent, ErrorEvent, 
-  ParallelStartEvent, SessionCreatedEvent, 
+import {
+  Message, StreamEvent,
+  LogEvent, AgentStream,
+  ToolInfoEvent, ContentDeltaEvent,
+  FinalResponseEvent, AgentCompleteEvent,
+  AgentStartEvent, ToolStartEvent,
+  ToolCompleteEvent, ErrorEvent,
+  ParallelStartEvent, SessionCreatedEvent,
   StreamCompleteEvent
 } from '../lib/types';
 
 const Input = ({ className, ...props }: React.InputHTMLAttributes<HTMLInputElement> & { className?: string }) => (
   <input 
-    className={`flex h-11 w-full bg-transparent border-0 border-b border-gray-200 dark:border-gray-800 px-0 py-3 text-sm transition-all duration-300 placeholder:text-gray-400 focus:border-gray-900 dark:focus:border-gray-100 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
+    className={`flex h-12 w-full bg-transparent border-0 border-b border-black dark:border-white px-0 py-4 text-sm transition-all duration-300 placeholder:text-gray-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 font-mono ${className}`}
     {...props}
   />
 );
 
 interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   className?: string;
-  variant?: "default" | "ghost";
+  variant?: "default" | "ghost" | "outline";
   size?: "default" | "sm" | "icon";
 }
 
 const Button = ({ className, variant = "default", size = "default", ...props }: ButtonProps) => {
-  const baseStyles = "inline-flex items-center justify-center text-sm font-medium transition-all duration-200 focus:outline-none disabled:pointer-events-none disabled:opacity-50 active:scale-95";
+  const baseStyles = "inline-flex items-center justify-center text-sm font-medium transition-all duration-200 focus:outline-none disabled:pointer-events-none disabled:opacity-50 active:scale-95 font-mono";
   const variants = {
-    default: "bg-gray-900 text-white hover:bg-gray-800 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-gray-200",
-    ghost: "hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100"
+    default: "bg-black text-white hover:bg-transparent hover:text-black border border-black dark:bg-white dark:text-black dark:hover:bg-transparent dark:hover:text-white dark:border-white",
+    ghost: "hover:bg-transparent hover:text-black border border-transparent hover:border-black dark:hover:text-white dark:hover:border-white",
+    outline: "border border-black hover:bg-black hover:text-white dark:border-white dark:hover:bg-white dark:hover:text-black"
   };
   const sizes = {
-    default: "h-11 px-6 rounded-lg",
-    sm: "h-8 px-3 rounded-md text-xs",
-    icon: "h-11 w-11 rounded-lg"
+    default: "h-10 px-4",
+    sm: "h-8 px-3 text-xs",
+    icon: "h-10 w-10"
   };
     
   return (
@@ -47,8 +48,6 @@ const Button = ({ className, variant = "default", size = "default", ...props }: 
     />
   );
 };
-
-
 
 interface StreamingFinanceChatProps {
   sessionId?: string | null;
@@ -64,13 +63,11 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
   
   // New state for tracking parallel streaming
   const [isParallelStreaming, setIsParallelStreaming] = useState(false);
-  // Remove ReportAgent streaming tracking per new design
-  // const [isReportStreaming, setIsReportStreaming] = useState(false);
-  // UI toggles for sections
+  
+  // UI toggles for sections - steps open by default
   const [showParallel, setShowParallel] = useState(true);
   const [showSteps, setShowSteps] = useState(true); // open by default
-  // Collapse all sections when final output starts streaming
-  const collapseSections = () => { setShowParallel(false); setShowSteps(false); };
+  const [showTools, setShowTools] = useState(false);
   
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
@@ -149,7 +146,6 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
     setIsLoading(true);
     setApiError(null);
     setIsParallelStreaming(false);
-    // setIsReportStreaming(false);
     
     const userMessage: Message = {
       id: `user_${Date.now()}`,
@@ -162,6 +158,7 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
         
     const assistantMessageId = `assistant_${Date.now()}`;
         
+    // Always add assistant message immediately
     setMessages(prev => [...prev, {
       id: assistantMessageId,
       role: 'assistant',
@@ -211,7 +208,9 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
             console.log('=== PARALLEL STREAMING STARTED ===');
             setIsParallelStreaming(true);
             setShowParallel(true); // ensure visible when parallel starts
-            
+            // Collapse other sections when streaming starts
+            setShowTools(false);
+                    
             setMessages(prevMessages => prevMessages.map(msg => {
               if (msg.id === assistantMessageId) {
                 return {
@@ -235,16 +234,16 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
           setMessages(prevMessages => prevMessages.map(msg => {
             if (msg.id === assistantMessageId) {
               const updatedMsg = { ...msg } as Message & { agent_streams: Record<string, AgentStream> };
-              
+                        
               // Handle agent-specific events
               if ('agent' in streamEvent && streamEvent.agent) {
                 const agentName = streamEvent.agent;
-                
+                            
                 // Initialize agent stream if it doesn't exist
                 if (!updatedMsg.agent_streams) {
                   updatedMsg.agent_streams = {} as Record<string, AgentStream>;
                 }
-                
+                            
                 if (!updatedMsg.agent_streams[agentName]) {
                   updatedMsg.agent_streams[agentName] = {
                     id: agentName,
@@ -254,9 +253,9 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
                     logs: []
                   } as AgentStream;
                 }
-                
+                            
                 const agentStream = updatedMsg.agent_streams[agentName];
-                
+                            
                 // Update agent stream based on event type
                 switch (streamEvent.type) {
                   case 'agent_start':
@@ -265,12 +264,12 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
                     agentStream.content = (streamEvent as AgentStartEvent).content || '';
                     agentStream.logs.push(streamEvent as AgentStartEvent);
                     break;
-                    
+                                  
                   case 'content_delta':
                     // Route all deltas to the specific agent section only
                     agentStream.content += (streamEvent as ContentDeltaEvent).delta || '';
                     break;
-                    
+                                  
                   case 'agent_complete':
                     agentStream.status = 'completed';
                     agentStream.endTime = (streamEvent as AgentCompleteEvent).timestamp;
@@ -280,7 +279,6 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
                       agentStream.content = (streamEvent as AgentCompleteEvent).content as string;
                     }
                     agentStream.logs.push(streamEvent as AgentCompleteEvent);
-
                     // If this is ResearchAgent, convert its response into a tool card at the end
                     if (agentName === 'ResearchAgent') {
                       const researchTool: ToolInfoEvent = {
@@ -294,31 +292,31 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
                       updatedMsg.completed_tools = [...(updatedMsg.completed_tools || []), researchTool];
                     }
                     break;
-                    
+                                  
                   case 'agent_error':
                     agentStream.status = 'error';
                     agentStream.content = (streamEvent as ErrorEvent).content || 'An error occurred';
                     agentStream.endTime = (streamEvent as ErrorEvent).timestamp;
                     agentStream.logs.push(streamEvent as ErrorEvent);
                     break;
-                    
+                                  
                   case 'tool_info':
                     agentStream.tools.push(streamEvent as ToolInfoEvent);
                     break;
-                    
+                                  
                   case 'tool_start':
                   case 'tool_complete':
                     agentStream.logs.push(streamEvent as ToolStartEvent | ToolCompleteEvent);
                     break;
                 }
               }
-              
+                        
               // Handle global message updates (Current steps + final wiring)
               switch (streamEvent.type as any) {
                 case 'tool_info':
                   updatedMsg.completed_tools = [...(updatedMsg.completed_tools || []), streamEvent as ToolInfoEvent];
                   break;
-                  
+                              
                 case 'agent_start':
                 case 'agent_complete':
                 case 'parallel_start': // treat as a log event
@@ -328,30 +326,30 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
                 case 'error':
                   updatedMsg.stream_logs = [...(updatedMsg.stream_logs || []), streamEvent as unknown as LogEvent];
                   break;
-                  
+                              
                 case 'content_delta':
                   // Only update main content live for ReportAgent
                   if ((streamEvent as ContentDeltaEvent).agent === 'ReportAgent') {
                     updatedMsg.content += cleanStreamContent((streamEvent as ContentDeltaEvent).delta || '');
                   }
                   break;
-                  
+                              
                 case 'final_response':
                   // End parallel streaming, commit final content & collapse sections
                   setIsParallelStreaming(false);
-                  collapseSections();
+                  setShowParallel(false);
+                  setShowSteps(false);
+                  setShowTools(true); // show tools after completion
                   updatedMsg.content = cleanStreamContent((streamEvent as FinalResponseEvent).content);
                   break;
-                  
+                              
                 case 'stream_complete':
                   isLoadingRef.current = false;
                   setIsLoading(false);
                   setIsParallelStreaming(false);
-                  // setIsReportStreaming(false);
-                  collapseSections();
                   break;
               }
-                                    
+                                              
               return updatedMsg;
             }
             return msg;
@@ -362,18 +360,16 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
           isLoadingRef.current = false;
           setIsLoading(false);
           setIsParallelStreaming(false);
-          // setIsReportStreaming(false);
         },
         onerror(err) {
           console.error("Stream error:", err);
           isLoadingRef.current = false;
           setIsLoading(false);
           setIsParallelStreaming(false);
-          // setIsReportStreaming(false);
           setApiError('Streaming failed - backend not available');
           setMessages(prev => prev.map(msg =>
             msg.id === assistantMessageId
-              ? { ...msg, content: "Sorry, the AI service is currently unavailable. Please check that the backend server is running on localhost:8001." }
+              ? { ...msg, content: "[ERROR] AI service unavailable. Check backend server on localhost:8001." }
               : msg
           ));
         }
@@ -383,11 +379,10 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
       isLoadingRef.current = false;
       setIsLoading(false);
       setIsParallelStreaming(false);
-      // setIsReportStreaming(false);
       setApiError('Failed to connect to AI service');
       setMessages(prev => prev.map(msg =>
         msg.id === assistantMessageId
-          ? { ...msg, content: "Unable to connect to the AI service. Please ensure the backend server is running on localhost:8001 and try again." }
+          ? { ...msg, content: "[ERROR] Unable to connect to AI service. Ensure backend server is running on localhost:8001." }
           : msg
       ));
     }
@@ -425,23 +420,20 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
     return decodeHtml(cleanContent);
   };
 
-  // Derived flag: report phase (no parallel streaming, assistant content present)
-  const isReportPhase = (msg: Message) => !isParallelStreaming && !!msg.content;
-
   return (
-    <div className="flex flex-col h-full bg-white dark:bg-gray-950 text-gray-900 dark:text-gray-100 relative">
+    <div className="flex flex-col h-full bg-white dark:bg-black text-black dark:text-white relative">
       {/* Header */}
-      <div className="border-b border-gray-100 dark:border-gray-900 px-6 py-4">
+      <div className="border-b border-black dark:border-white px-6 py-4">
         <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-full bg-gray-900 dark:bg-gray-100 flex items-center justify-center">
-            <Bot className="h-4 w-4 text-white dark:text-gray-900" />
+          <div className="w-8 h-8 border border-black dark:border-white flex items-center justify-center">
+            <Terminal className="h-4 w-4 text-black dark:text-white" />
           </div>
           <div>
-            <h1 className="text-sm font-medium">Finance Assistant</h1>
-            <p className="text-xs text-gray-500">
-              {apiError ? 'Offline mode - backend unavailable' : 
-               isParallelStreaming ? 'Processing with multiple agents...' :
-               'AI-powered financial analysis'}
+            <h1 className="text-sm font-medium font-mono">FINANCE_AGENT_CLI</h1>
+            <p className="text-xs text-gray-500 font-mono">
+              {apiError ? '[OFFLINE_MODE] backend unavailable' :
+                isParallelStreaming ? '[PROCESSING] multiple agents active...' :
+               '[READY] ai-powered financial analysis'}
             </p>
           </div>
         </div>
@@ -454,26 +446,26 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
       >
         {messages.length === 0 && (
           <div className="flex flex-col items-center justify-center h-full text-center animate-fade-in">
-            <div className="w-16 h-16 rounded-full bg-gray-50 dark:bg-gray-900 flex items-center justify-center mb-6 animate-float">
-              <MessageCircle className="h-8 w-8 text-gray-400" />
+            <div className="w-16 h-16 border border-black dark:border-white flex items-center justify-center mb-6 animate-float">
+              <MessageCircle className="h-8 w-8 text-black dark:text-white" />
             </div>
-            <h2 className="text-lg font-medium mb-2 text-gray-900 dark:text-gray-100">
-              Start a conversation
+            <h2 className="text-lg font-medium mb-2 font-mono">
+              [SYSTEM_READY]
             </h2>
-            <p className="text-sm text-gray-500 max-w-sm">
-              Ask about financial markets, stocks, or economic trends to begin.
+            <p className="text-sm text-gray-500 max-w-sm font-mono">
+              Enter financial query to begin analysis
             </p>
             {apiError && (
-              <div className="mt-4 p-3 bg-gray-100 dark:bg-gray-800 rounded-lg max-w-md">
-                <p className="text-xs text-gray-600 dark:text-gray-400">
-                  Note: Backend service unavailable. Some features may be limited.
+              <div className="mt-4 p-3 border border-black dark:border-white max-w-md">
+                <p className="text-xs text-gray-500 font-mono">
+                  [WARNING] Backend service unavailable. Limited functionality.
                 </p>
               </div>
             )}
           </div>
         )}
 
-        <div className="max-w-6xl mx-auto space-y-8">
+        <div className="max-w-4xl mx-auto space-y-8">
           {messages.map((message, index) => (
             <div 
               key={message.id} 
@@ -481,112 +473,146 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
               style={{ animationDelay: `${index * 50}ms` }}
             >
               {message.role === 'assistant' && (
-                <div className="flex-shrink-0 w-8 h-8 rounded-full bg-gray-900 dark:bg-gray-100 flex items-center justify-center mt-1">
-                  <Bot className="h-4 w-4 text-white dark:text-gray-900" />
+                <div className="flex-shrink-0 w-8 h-8 border border-black dark:border-white flex items-center justify-center mt-1">
+                  <Bot className="h-4 w-4 text-black dark:text-white" />
                 </div>
               )}
-              
-              <div className={`max-w-[90%] ${message.role === 'user' ? 'order-last' : ''}`}>
-                <div className={`p-4 rounded-2xl transition-all duration-200 ${
+                        
+              <div className={`max-w-[85%] ${message.role === 'user' ? 'order-last' : ''}`}>
+                <div className={`p-6 transition-all duration-200 border ${
                   message.role === 'user' 
-                    ? 'bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900' 
-                    : 'bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800'
+                    ? 'bg-black text-white dark:bg-white dark:text-black border-black dark:border-white' 
+                    : 'bg-white dark:bg-black border-black dark:border-white'
                 }`}>
-                  {/* Section Controls */}
+                  
+                  {/* Assistant message always shows, even when empty */}
                   {message.role === 'assistant' && (
-                    <div className="flex flex-wrap gap-2 mb-4">
-                      <Button size="sm" variant="ghost" onClick={() => { setShowParallel(true); setShowSteps(true); }}>
-                        Expand Sections
-                      </Button>
-                      {message.is_parallel && (
-                        <Button size="sm" variant="ghost" onClick={() => setShowParallel(v => !v)}>
-                          {showParallel ? 'Hide' : 'Show'} Parallel Agents
-                        </Button>
+                    <>
+                      {/* Section Controls - Individual dropdowns */}
+                      {(message.is_parallel || (message.stream_logs && message.stream_logs.length > 0) || (message.completed_tools && message.completed_tools.length > 0)) && (
+                        <div className="mb-6 pb-4 border-b border-black dark:border-white">
+                          <div className="flex flex-wrap gap-2">
+                            {message.is_parallel && (
+                              <Button 
+                                size="sm" 
+                                variant="outline" 
+                                onClick={() => setShowParallel(v => !v)}
+                                className="text-xs"
+                              >
+                                {showParallel ? <ChevronDown className="h-3 w-3 mr-1" /> : <ChevronRight className="h-3 w-3 mr-1" />}
+                                AGENTS ({Object.keys(message.agent_streams || {}).length})
+                              </Button>
+                            )}
+                            {message.stream_logs && message.stream_logs.length > 0 && (
+                              <Button 
+                                size="sm" 
+                                variant="outline" 
+                                onClick={() => setShowSteps(v => !v)}
+                                className="text-xs"
+                              >
+                                {showSteps ? <ChevronDown className="h-3 w-3 mr-1" /> : <ChevronRight className="h-3 w-3 mr-1" />}
+                                STEPS ({message.stream_logs.length})
+                              </Button>
+                            )}
+                            {message.completed_tools && message.completed_tools.length > 0 && (
+                              <Button 
+                                size="sm" 
+                                variant="outline" 
+                                onClick={() => setShowTools(v => !v)}
+                                className="text-xs"
+                              >
+                                {showTools ? <ChevronDown className="h-3 w-3 mr-1" /> : <ChevronRight className="h-3 w-3 mr-1" />}
+                                TOOLS ({message.completed_tools.length})
+                              </Button>
+                            )}
+                          </div>
+                        </div>
                       )}
-                      <Button size="sm" variant="ghost" onClick={() => setShowSteps(v => !v)}>
-                        {showSteps ? 'Hide' : 'Show'} Steps
-                      </Button>
-                    </div>
-                  )}
 
-                  {/* Parallel agent streams (DB + Research) side by side */}
-                  {message.is_parallel && message.agent_streams && Object.keys(message.agent_streams).length > 0 && isParallelStreaming && showParallel && (
-                    <div className="mb-6">
-                      <div className="flex items-center justify-between mb-2">
-                        <div className="text-sm font-medium text-gray-600 dark:text-gray-400">
-                          Multiple agents working in parallel...
+                      {/* Parallel agent streams */}
+                      {message.is_parallel && message.agent_streams && Object.keys(message.agent_streams).length > 0 && isParallelStreaming && showParallel && (
+                        <div className="mb-6">
+                          <ParallelAgentDisplay 
+                            agentStreams={Object.fromEntries(Object.entries(message.agent_streams || {}).filter(([k]) => k === 'DatabaseAgent' || k === 'ResearchAgent'))}
+                            isStreaming={isParallelStreaming}
+                          />
+                        </div>
+                      )}
+
+                      {/* Processing steps section */}
+                      {showSteps && message.stream_logs && message.stream_logs.length > 0 && (
+                        <div className="mb-6">
+                          <div className="border border-black dark:border-white overflow-hidden">
+                            <div className="px-4 py-3 border-b border-black dark:border-white">
+                              <div className="flex items-center gap-2">
+                                <Activity className="h-3 w-3" />
+                                <span className="text-xs font-medium font-mono">[PROCESSING_STEPS]</span>
+                              </div>
+                            </div>
+                            <div className="p-4 max-h-48 overflow-y-auto">
+                              <div className="space-y-2">
+                                {message.stream_logs.map((log, idx) => (
+                                  <div key={idx} className="flex items-start gap-3 text-xs font-mono">
+                                    <div className="w-16 flex-shrink-0 text-gray-500 uppercase">
+                                      {log.type.replace('_', ' ')}
+                                    </div>
+                                    <div className="flex-1 text-black dark:text-white">
+                                      {log.content}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Main content */}
+                      <div className="prose prose-sm max-w-none">
+                        <div className="whitespace-pre-wrap leading-relaxed text-sm font-mono">
+                          {message.content || (isLoading && messages[messages.length - 1].id === message.id && (
+                            <span className="text-gray-500">[PROCESSING...]<span className="animate-blink">_</span></span>
+                          ))}
+                          {isLoading && message.content && message.id.startsWith('assistant') && messages[messages.length - 1].id === message.id && (
+                            <span className="inline-block w-1 h-4 bg-black dark:bg-white animate-blink ml-1"></span>
+                          )}
                         </div>
                       </div>
-                      <ParallelAgentDisplay 
-                        agentStreams={Object.fromEntries(Object.entries(message.agent_streams || {}).filter(([k]) => k === 'DatabaseAgent' || k === 'ResearchAgent'))}
-                        isStreaming={isParallelStreaming}
-                      />
-                    </div>
-                  )}
 
-                  {/* Remove dedicated ReportAgent streaming section */}
-
-                  {/* Minimal beautiful steps section, open by default */}
-                  <div className={showSteps ? '' : 'hidden'}>
-                    <div className="rounded-lg border border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-900/40 p-3 mb-4">
-                      <div className="flex items-center gap-2 mb-2">
-                        <span className="inline-block w-2 h-2 rounded-full bg-blue-500" />
-                        <span className="text-xs font-semibold text-gray-700 dark:text-gray-300 tracking-wide">Processing Steps</span>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        {(message.stream_logs || []).map((log, idx) => (
-                          <span key={idx} className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-300">
-                            <span className="font-mono text-[10px] uppercase text-gray-500 dark:text-gray-400">{log.type}</span>
-                            {log.content && <span className="text-gray-700 dark:text-gray-300">• {log.content}</span>}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Final answer first during report phase */}
-                  {isReportPhase(message) && (
-                    <div className="whitespace-pre-wrap leading-relaxed text-sm mt-2 mb-3">
-                      {message.content}
-                      {isLoading && message.id.startsWith('assistant') && messages[messages.length - 1].id === message.id && (
-                        <span className="inline-block w-1 h-4 bg-gray-400 animate-pulse ml-1 rounded-sm"></span>
+                      {/* Tools section */}
+                      {showTools && message.completed_tools && message.completed_tools.length > 0 && (
+                        <div className="space-y-4 mt-6 pt-4 border-t border-black dark:border-white">
+                          <div className="flex items-center gap-2 text-xs font-medium text-black dark:text-white font-mono">
+                            <Settings className="h-3 w-3" />
+                            <span>[TOOLS_EXECUTED] ({message.completed_tools.length})</span>
+                          </div>
+                          <div className="space-y-3">
+                            {message.completed_tools.map((tool, index) => (
+                              <ToolCallDisplay key={`tool_${tool.timestamp}_${index}`} tool={tool} />
+                            ))}
+                          </div>
+                        </div>
                       )}
-                    </div>
+                    </>
                   )}
 
-                  {/* Tools after streaming is done (and below the final message in report phase) */}
-                  {message.role === 'assistant' && !isParallelStreaming && message.completed_tools && message.completed_tools.length > 0 && (
-                    <div className="space-y-3 mt-2">
-                      <div className="flex items-center gap-2 text-xs font-medium text-gray-500 dark:text-gray-400">
-                        <Settings className="h-3 w-3" />
-                        <span>Tools Used ({message.completed_tools.length})</span>
+                  {/* User message */}
+                  {message.role === 'user' && (
+                    <div className="prose prose-sm max-w-none">
+                      <div className="whitespace-pre-wrap leading-relaxed text-sm font-mono">
+                        {message.content}
                       </div>
-                      <div className="space-y-2">
-                        {message.completed_tools.map((tool, index) => (
-                          <ToolCallDisplay key={`tool_${tool.timestamp}_${index}`} tool={tool} />
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Final answer fallback (during earlier phases) */}
-                  {!isReportPhase(message) && (
-                    <div className="whitespace-pre-wrap leading-relaxed text-sm mt-2">
-                      {message.content}
-                      {isLoading && message.id.startsWith('assistant') && messages[messages.length - 1].id === message.id && (
-                        <span className="inline-block w-1 h-4 bg-gray-400 animate-pulse ml-1 rounded-sm"></span>
-                      )}
                     </div>
                   )}
                 </div>
-                <div className={`text-xs text-gray-400 mt-2 ${message.role === 'user' ? 'text-right' : 'text-left'}`}>
-                  {new Date(message.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                <div className={`text-xs text-gray-500 mt-2 font-mono ${message.role === 'user' ? 'text-right' : 'text-left'}`}>
+                  [{new Date(message.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}]
                 </div>
               </div>
-                        
+                                  
               {message.role === 'user' && (
-                <div className="flex-shrink-0 w-8 h-8 rounded-full bg-gray-100 dark:bg-gray-800 flex items-center justify-center mt-1">
-                  <User className="h-4 w-4 text-gray-600 dark:text-gray-400" />
+                <div className="flex-shrink-0 w-8 h-8 border border-black dark:border-white flex items-center justify-center mt-1">
+                  <User className="h-4 w-4 text-black dark:text-white" />
                 </div>
               )}
             </div>
@@ -599,24 +625,24 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
       {showScrollButton && (
         <button
           onClick={scrollToBottom}
-          className="fixed bottom-24 right-6 w-10 h-10 bg-gray-900 dark:bg-gray-100 text-white dark:text-gray-900 rounded-full shadow-lg hover:shadow-xl transition-all duration-200 flex items-center justify-center animate-fade-in hover:scale-105 active:scale-95"
+          className="fixed bottom-24 right-6 w-10 h-10 bg-black dark:bg-white text-white dark:text-black border border-black dark:border-white transition-all duration-200 flex items-center justify-center animate-fade-in hover:scale-105 active:scale-95"
         >
           <ArrowDown className="h-4 w-4" />
         </button>
       )}
 
       {/* Input Area */}
-      <div className="border-t border-gray-100 dark:border-gray-900 px-6 py-6">
-        <div className="max-w-6xl mx-auto">
+      <div className="border-t border-black dark:border-white px-6 py-6">
+        <div className="max-w-4xl mx-auto">
           <div className="flex items-end gap-4">
             <div className="flex-1">
               <Input
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyPress={handleKeyPress}
-                placeholder={apiError ? "Type a message (offline mode)..." : 
-                           isParallelStreaming ? "Agents are processing..." :
-                           "Ask about markets, stocks, or trends..."}
+                placeholder={apiError ? "enter query [offline mode]..." :
+                            isParallelStreaming ? "[agents processing...]" :
+                           "enter financial query..."}
                 disabled={isLoading}
               />
             </div>

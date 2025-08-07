@@ -21,13 +21,13 @@ export default function Home() {
   };
 
   return (
-    <main className="h-screen flex bg-white dark:bg-gray-950">
+    <main className="h-screen flex bg-white dark:bg-black">
       <ChatSidebar
         currentSessionId={currentSessionId}
         onSessionSelect={handleSessionSelect}
         onNewSession={handleNewSession}
       />
-      <div className="flex-1">
+      <div className="flex-1 min-w-0">
         <StreamingFinanceChat sessionId={currentSessionId} />
       </div>
     </main>
