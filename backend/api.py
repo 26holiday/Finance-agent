@@ -98,10 +98,13 @@ async def process_agent_query(query: str, session_id: str) -> ChatResponse:
         print(f"✅ [API-EXEC] Query processing completed")
         print(f"📊 [API-TOOLS] Tools used: {len(tool_tracker.completed_tools)}")
         
-        # Extract the final output
+        # Extract the final output, handle exceptions gracefully
         if hasattr(result, 'final_output'):
             content = result.final_output
             print(f"📤 [API-OUTPUT] Using result.final_output")
+        elif isinstance(result, Exception):
+            content = f"Error: {str(result)}"
+            print(f"📤 [API-OUTPUT] Exception encountered: {content}")
         else:
             content = str(result)
             print(f"📤 [API-OUTPUT] Using string conversion of result")

@@ -1,437 +1,747 @@
-"""
-Database operations for the finance agent system.
-Handles PostgreSQL connections via MCP (Model Context Protocol).
-"""
-
 import asyncio
-from typing import List, Dict, Any, Optional
-import logging
-from collections import defaultdict
-from config import DB_CONFIG
+import os
+import json
+import uuid
+from typing import Dict, Any, List, Optional, AsyncGenerator
 from dataclasses import dataclass
-from mcp.client import stdio
-
+from datetime import datetime
+import contextvars
+import logging
+from contextlib import asynccontextmanager
+from agents.mcp import MCPServerStdio
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from sqlalchemy import text, MetaData, Table, inspect
+from sqlalchemy.exc import SQLAlchemyError, OperationalError, TimeoutError as SQLTimeoutError
+from sqlalchemy.pool import QueuePool
+import asyncpg
+from agents import Agent, ModelSettings, function_tool
+from schemas import SQLQueryRequest, SQLQueryResponse
+import config
+from dotenv import load_dotenv
+# Setup logging
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+load_dotenv()
+use_mcp = False  # Global flag to control MCP usage
+mcp_server: Optional[MCPServerStdio] = None  # Global MCP server instance
+
+@function_tool
+async def get_current_date() -> str:
+    """
+    Get the current date in ISO format.
+    """
+    return datetime.now().isoformat()
+
+# Overwrite the current context with a new FinanceContext
+@dataclass
+class FinanceContext:
+    session_id: str
+    user_id: str = "user_default"
+    conversation_count: int = 0
+    tool_tracker: Optional[Any] = None
 
 @dataclass
-class TableStructure:
-    table_name: str
-    columns: List[Dict[str, Any]]
+class DatabaseConnectionState:
+    """Track database connection health"""
+    is_connected: bool = False
+    last_connection_attempt: Optional[datetime] = None
+    connection_failures: int = 0
+    last_error: Optional[str] = None
+    engine_created: bool = False
 
-class DatabaseManager:
-    def __init__(self):
-        self.mcp = None
-        self._initialize_mcp()
-        self.name = "FinancialDatabaseServer"
+class PostgreSQLFallbackManager:
+    """
+    Persistent PostgreSQL connection manager with connection pooling
+    """
     
-    def _initialize_mcp(self):
-        """Initialize the MCP server connection."""
-        try:
-            # Build PostgreSQL connection URL
-            postgres_url = f"postgresql://{DB_CONFIG['user']}:{DB_CONFIG['password']}@{DB_CONFIG['host']}:{DB_CONFIG['port']}/{DB_CONFIG['database']}"
-            
-            logger.info(f"Initializing MCP with PostgreSQL URL: postgresql://{DB_CONFIG['user']}:***@{DB_CONFIG['host']}:{DB_CONFIG['port']}/{DB_CONFIG['database']}")
-            
-            # Store connection parameters for later use
-            self.postgres_url = postgres_url
-            self.mcp = None  # Will be initialized in _ensure_mcp_connected
-            
-            logger.info("MCP server parameters initialized")
-            
-        except Exception as e:
-            logger.error(f"Failed to initialize MCP server: {e}")
-            raise
-    
-    async def _ensure_mcp_connected(self):
-        """Ensure MCP connection is established."""
-        if self.mcp is None:
-            # Create stdio server parameters
-            server_params = stdio.StdioServerParameters(
-                command="npx",
-                args=["-y", "@modelcontextprotocol/server-postgres", self.postgres_url]
-            )
-            
-            # Use async context manager to create the client
-            self.mcp = stdio.stdio_client(server_params)
-            await self.mcp.__aenter__()
-            logger.info("MCP server connection established")
-    
-    async def close(self):
-        """Close MCP connection."""
-        if self.mcp:
+    def __init__(self, max_pool_size: int = 10, pool_timeout: int = 30, query_timeout: int = 30):
+        self.engine = None
+        self.async_session = None
+        self.connection_state = DatabaseConnectionState()
+        self.max_pool_size = max_pool_size
+        self.pool_timeout = pool_timeout
+        self.query_timeout = query_timeout
+        self.metadata = None
+        self.tables_cache = {}
+        self._lock = asyncio.Lock()  # For thread-safe operations
+        
+    async def initialize(self) -> bool:
+        """
+        Initialize the PostgreSQL connection with connection pooling
+        """
+        async with self._lock:
+            if self.connection_state.engine_created and self.connection_state.is_connected:
+                logger.info("✅ PostgreSQL connection already established")
+                return True
             try:
-                await self.mcp.__aexit__(None, None, None)
-                logger.info("MCP server connection closed")
-                self.mcp = None
-            except Exception as e:
-                logger.error(f"Error closing MCP connection: {e}")
-    
-    async def execute_query(self, query: str, params: Optional[tuple] = None) -> List[Dict[str, Any]]:
-        """Execute a query and return results using MCP."""
-        try:
-            await self._ensure_mcp_connected()
-            
-            logger.debug(f"Executing query via MCP: {query[:200]}...")
-            if params:
-                logger.debug(f"Query params: {params}")
-            
-            # Use MCP to execute the query
-            # For parameterized queries, we need to format them properly
-            if params:
-                # Convert tuple params to list for easier handling
-                param_list = list(params)
-                formatted_query = query
+                logger.info("🔄 Initializing PostgreSQL fallback connection...")
                 
-                # Simple parameter substitution for MCP
-                # Note: In production, you might want more sophisticated parameter handling
-                for i, param in enumerate(param_list):
-                    if isinstance(param, str):
-                        formatted_query = formatted_query.replace(f'${i+1}', f"'{param}'")
-                    else:
-                        formatted_query = formatted_query.replace(f'${i+1}', str(param))
+                # Parse Supabase URL to get connection components
+                supabase_url = config.SUPABASE_URL
+                if not supabase_url:
+                    raise ValueError("SUPABASE_URL not configured")
+                # Convert HTTP URL to asyncpg format if needed
+                db_url = self._convert_supabase_url_to_asyncpg(supabase_url)
                 
-                # Also handle %s style parameters
+                print(f"[DB INIT] Using database connection string: {db_url}")
+                
                 try:
-                    formatted_query = query % params
-                except:
-                    # If % formatting fails, use the query as-is
-                    formatted_query = query
-            else:
-                formatted_query = query
-            
-            # Call MCP query tool
-            result = await self.mcp.call_tool("query", {"sql": formatted_query})
-            
-            if result and hasattr(result, 'content'):
-                # Parse MCP result
-                if isinstance(result.content, list) and len(result.content) > 0:
-                    content = result.content[0]
-                    if hasattr(content, 'text'):
-                        # MCP returns results as text, we need to parse it
-                        import json
-                        try:
-                            data = json.loads(content.text)
-                            if isinstance(data, list):
-                                logger.debug(f"Query returned {len(data)} rows via MCP")
-                                return data
-                            else:
-                                logger.debug("Query executed successfully via MCP (no return data)")
-                                return []
-                        except json.JSONDecodeError:
-                            # If not JSON, try to parse as plain text result
-                            logger.debug("Query executed successfully via MCP (non-JSON result)")
-                            return []
+                # Create async engine with connection pooling
+                    self.engine = create_async_engine(
+                        db_url,
+                        # poolclass=QueuePool,
+                        pool_size=5,  # Number of connections to maintain
+                        max_overflow=self.max_pool_size - 5,  # Additional connections if needed
+                        pool_timeout=self.pool_timeout,  # Timeout for getting connection from pool
+                        pool_pre_ping=True,  # Verify connections before use
+                        pool_recycle=3600,  # Recycle connections every hour
+                        echo=False,  # Set to True for SQL debugging
+                        query_cache_size=1200,
+                        connect_args={
+                            "command_timeout": self.query_timeout,
+                            "timeout": 10,
+                        }
+                    )
+                except asyncpg.InvalidCatalogNameError as e:
+                    logger.error(f"❌ Invalid catalog name: {str(e)}. Please check your database configuration.")
+                    return False
                 
-            logger.debug("Query executed successfully via MCP (empty result)")
-            return []
-                    
-        except Exception as e:
-            logger.error(f"MCP database query error: {e}")
-            logger.error(f"Query that failed: {query[:500]}...")
-            logger.error(f"Params: {params}")
-            logger.error(f"Error type: {type(e).__name__}")
-            logger.error(f"Error args: {e.args}")
-            raise Exception(f"Database error: {str(e)}")
+                try:
+                # Create session maker
+                    self.async_session = async_sessionmaker(
+                        self.engine,
+                        class_=AsyncSession,
+                        expire_on_commit=False
+                    )
+                except SQLAlchemyError as e:
+                    logger.error(f"❌ Failed to create async session: {str(e)}")
+                    return False
+                # Test connection
+                try:
+                    await self._test_connection()
+                except Exception as e:
+                    logger.error(f"❌ Database connection test failed: {str(e)}")
+                    return False
+
+                # Cache table metadata for faster queries
+                await self._cache_table_metadata()
+                
+                self.connection_state.is_connected = True
+                self.connection_state.engine_created = True
+                self.connection_state.connection_failures = 0
+                self.connection_state.last_error = None
+                
+                logger.info("✅ PostgreSQL fallback system initialized successfully")
+                return True
+                
+            except Exception as e:
+                self.connection_state.is_connected = False
+                self.connection_state.connection_failures += 1
+                self.connection_state.last_error = str(e)
+                self.connection_state.last_connection_attempt = datetime.now()
+                
+                logger.error(f"❌ PostgreSQL initialization failed: {str(e)}")
+                return False
     
-    async def get_postgres_schema(self) -> Dict[str, List[Dict[str, Any]]]:
-        """
-        Get the PostgreSQL database schema.
-
-        Returns:
-            dict: A dictionary representation of the database schema.
-        """
-        schema = defaultdict(list)
-        query = """
-        SELECT
-            table_name,
-            column_name,
-            data_type,
-            is_nullable
-        FROM
-            information_schema.columns
-        WHERE
-            table_schema = 'public'
-        ORDER BY
-            table_name,
-            ordinal_position
-        """
-        
-        try:
-            results = await self.execute_query(query)
-            
-            for row in results:
-                table_name = row['table_name']
-                schema[table_name].append({
-                    "column_name": row['column_name'],
-                    "data_type": row['data_type'],
-                    "is_nullable": row['is_nullable']
-                })
-            
-            logger.info(f"Retrieved schema for {len(schema)} tables")
-            return dict(schema)
-            
-        except Exception as e:
-            logger.error(f"Failed to retrieve database schema: {e}")
-            return {}
-        
-    # Get specific table structures
-    async def get_table_structure(self, table_name: str) -> TableStructure:
-        """Get the structure of a specific table."""
-        query = """
-        SELECT
-            column_name,
-            data_type,
-            is_nullable
-        FROM
-            information_schema.columns
-        WHERE
-            table_name = %s
-        ORDER BY
-            ordinal_position
-        """
-        try:
-            columns = await self.execute_query(query, (table_name,))
-            logger.debug(f"Retrieved {len(columns)} columns for table {table_name}")
-            return TableStructure(table_name=table_name, columns=columns)
-        except Exception as e:
-            logger.error(f"Failed to get table structure for {table_name}: {e}")
-            return TableStructure(table_name=table_name, columns=[])
-
-    async def get_views_structure_via_database(self) -> Dict[str, List[Dict[str, Any]]]:
-        """
-        Get the structure of all views in the database.
-
-        Returns:
-            dict: A dictionary with view names as keys and their column structures as values.
-        """
-        query = """
-        SELECT
-            table_name,
-            column_name,
-            data_type,
-            is_nullable
-        FROM
-            information_schema.columns
-        WHERE
-            table_schema = 'public' AND table_name IN (
-                SELECT table_name FROM information_schema.views WHERE table_schema = 'public'
-            )
-        ORDER BY
-            table_name, ordinal_position
-        """
-        
-        try:
-            results = await self.execute_query(query)
-            views_structure = defaultdict(list)
-            
-            for row in results:
-                views_structure[row['table_name']].append({
-                    "column_name": row['column_name'],
-                    "data_type": row['data_type'],
-                    "is_nullable": row['is_nullable']
-                })
-            
-            logger.info(f"Retrieved structure for {len(views_structure)} views")
-            return dict(views_structure)
-            
-        except Exception as e:
-            logger.error(f"Failed to retrieve views structure: {e}")
-            return {}
-        
-    async def views_structure_hardcoded(self) -> Dict[str, List[Dict[str, Any]]]:
-        """
-        Hardcoded structure of views.
-        """
-        return {
-            "v_web_scrape_transactions": {
-                """
-                CREATE VIEW public.v_web_scrape_transactions AS
-                    SELECT 
-                    r.id as report_id,
-                    r.filer_name,
-                    r.office,
-                    r.filing_year,
-                    r.filing_type,
-                    r.pdf_file,
-                    t.id as transaction_id,
-                    t.transaction_id as external_transaction_id,
-                    t.owner,
-                    t.asset_name,
-                    t.asset_type,
-                    t.ticker,
-                    t.transaction_type,
-                    t.date as transaction_date,
-                    t.notification_date,
-                    t.amount,
-                    t.cap_gain_gt_200,
-                    t.description,
-                    t.filing_status,
-                    f.id as filer_id,
-                    f.name as filer_display_name,
-                    f.name_as_disclosure,
-                    f.status,
-                    f.state_or_district
-                    FROM web_scrape_transaction t
-                    JOIN web_scrape_report r ON t.record_id = r.id
-                    LEFT JOIN web_scrape_filer_records fr ON r.id = fr.report_id
-                    LEFT JOIN web_scrape_filer f ON fr.filer_id = f.id;
-                """
-            },
-            "v_financial_summary": {
-                """
-                create view
-                    public.v_financial_summary as
-                    select
-                    t.id as transaction_id,
-                    p.name as politician_name,
-                    r.id as report_id,
-                    r.report_type,
-                    r.report_url,
-                    r.filed_date,
-                    r.chamber,
-                    t.transaction_date,
-                    t.owner,
-                    t.ticker,
-                    t.asset_name,
-                    t.asset_type,
-                    t.transaction_type,
-                    t.starting_amount,
-                    t.ending_amount
-                    from
-                    app_transaction t
-                    join app_politician p on t.politician_id = p.id
-                    join app_report r on t.report_id = r.id;
-                """
-            },
-        }
     
-    async def check_database_status(self) -> Dict[str, Any]:
-        """Check database status and available tables/views."""
+    def _convert_supabase_url_to_asyncpg(self, supabase_url: str) -> str:
+        """
+        Converts a standard PostgreSQL connection URL to one compatible 
+        with SQLAlchemy's asyncpg driver by ensuring the scheme is "postgresql+asyncpg".
+        """
+        # 1. Validate the input URL to ensure it's not empty.
+        if not supabase_url:
+            raise ValueError("Input Supabase URL cannot be empty.")
+            
+        # 2. Check if the URL is already in the correct format. If so, do nothing.
+        if supabase_url.startswith("postgresql+asyncpg://"):
+            return supabase_url
+            
+        # 3. Check if it's a standard PostgreSQL URL that needs modification.
+        if supabase_url.startswith("postgresql://"):
+            # Replace the scheme to add the required "+asyncpg" driver specifier.
+            supabase_url = supabase_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+            print(f"🔄 Converted Supabase URL to asyncpg format: {supabase_url}")
+            return supabase_url
+
+        # 4. If the URL format is unknown, raise an error.
+        raise ValueError(f"Invalid URL format. Expected 'postgresql://...' but got '{supabase_url}'.")
+    
+    async def _test_connection(self):
+        """Test the database connection"""
+        async with self.engine.begin() as conn:
+            result = await conn.execute(text("SELECT 1"))
+            result.fetchone()
+            logger.info("✅ Database connection test successful")
+    
+    async def _cache_table_metadata(self):
+        """Cache table metadata for faster query building"""
         try:
-            # Check tables
-            tables_query = """
-            SELECT table_name, table_type 
-            FROM information_schema.tables 
-            WHERE table_schema = 'public'
-            ORDER BY table_name
-            """
-            tables = await self.execute_query(tables_query)
-            
-            # Check views specifically
-            views_query = """
-            SELECT table_name as view_name
-            FROM information_schema.views 
-            WHERE table_schema = 'public'
-            ORDER BY table_name
-            """
-            views = await self.execute_query(views_query)
-            
-            # Check if our expected views exist
-            expected_views = ['v_web_scrape_transactions', 'v_financial_summary']
-            existing_views = [v['view_name'] for v in views]
-            missing_views = [v for v in expected_views if v not in existing_views]
-            
-            status = {
-                "connected": True,
-                "total_tables": len([t for t in tables if t['table_type'] == 'BASE TABLE']),
-                "total_views": len(views),
-                "available_tables": [t['table_name'] for t in tables if t['table_type'] == 'BASE TABLE'],
-                "available_views": existing_views,
-                "expected_views": expected_views,
-                "missing_views": missing_views
-            }
-            
-            logger.info(f"Database status check: {status}")
-            return status
-            
+            async with self.engine.begin() as conn:
+                # Get table information
+                self.metadata = MetaData()
+                await conn.run_sync(self.metadata.reflect)
+                
+                # Cache table names and basic structure
+                self.tables_cache = {
+                    "app_relevant_data": {
+                        "columns": [
+                            "politician_id", "politician_name", "chamber", "report_type",
+                            "filed_date", "transaction_date", "owner", "ticker", "asset_name", 
+                            "asset_type", "transaction_type", "starting_amount", "ending_amount"
+                        ]
+                    },
+                    "v_financial_summary_enhanced": {
+                        "columns": [
+                            "politician_name", "politician_status", "state", "district", "chamber",
+                            "filing_type", "filing_year", "filed_date", "filer_name", "transaction_date",
+                            "notification_date", "owner", "ticker", "asset_name", "asset_type",
+                            "transaction_type", "starting_amount", "ending_amount", "transaction_description"
+                        ]
+                    }
+                }
+                
+                logger.info("✅ Table metadata cached successfully")
+                
         except Exception as e:
-            logger.error(f"Database status check failed: {e}")
-            return {
-                "connected": False,
-                "error": str(e),
-                "total_tables": 0,
-                "total_views": 0,
-                "available_tables": [],
-                "available_views": [],
-                "missing_views": ['v_web_scrape_transactions', 'v_financial_summary']
-            }
-
-    async def safe_ilike_query(self, table: str, column: str, search_term: str, additional_where: str = "", limit: int = None) -> List[Dict[str, Any]]:
+            logger.warning(f"⚠️ Failed to cache table metadata: {str(e)}")
+    
+    async def execute_query(self, query: str, parameters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
-        Perform a case-insensitive search using UPPER() instead of ILIKE to avoid cursor issues.
-        
-        Args:
-            table: Table/view name
-            column: Column to search in
-            search_term: Term to search for
-            additional_where: Additional WHERE conditions
-            limit: Optional LIMIT clause
+        Execute a SQL query with proper error handling and connection management
         """
-        # Use UPPER() comparison instead of ILIKE for compatibility
-        search_term_upper = search_term.upper()
         
-        base_query = f"SELECT * FROM {table} WHERE UPPER({column}) LIKE UPPER(%s)"
+        print(f"🔄 Executing query: {query} with parameters: {parameters}")
         
-        if additional_where:
-            base_query += f" AND {additional_where}"
-            
-        if limit:
-            base_query += f" LIMIT {limit}"
-            
-        return await self.execute_query(base_query, (f'%{search_term}%',))
-
-    async def test_query_with_debugging(self, query: str, params: Optional[tuple] = None) -> Dict[str, Any]:
-        """Test a query with detailed debugging information using MCP."""
+        if not self.connection_state.is_connected:
+            # Attempt to reconnect
+            if not await self.initialize():
+                return {
+                    "success": False,
+                    "error": "Database connection not available",
+                    "data": [],
+                    "row_count": 0
+                }
+        
         try:
-            await self._ensure_mcp_connected()
-            
-            logger.info(f"Testing query via MCP: {query}")
-            logger.info(f"With params: {params}")
-            
-            # Execute query via MCP
-            result = await self.execute_query(query, params)
-            
-            if result:
-                logger.info(f"Query returned {len(result)} rows")
-                if result:
-                    first_row = result[0]
-                    logger.info(f"First row type: {type(first_row)}")
-                    logger.info(f"First row: {first_row}")
-                    
-                    columns = list(first_row.keys()) if isinstance(first_row, dict) else []
-                    logger.info(f"Query columns: {columns}")
+            async with self.async_session() as session:
+                # Execute query with timeout
+                result = await asyncio.wait_for(
+                    session.execute(text(query), parameters or {}),
+                    timeout=self.query_timeout
+                )
+                
+                # Fetch results
+                rows = result.fetchall()
+                
+                # Convert to list of dictionaries
+                if rows:
+                    columns = list(result.keys())
+                    data = [dict(zip(columns, row)) for row in rows]
+                else:
+                    data = []
+                
+                # Commit the session (though SELECT queries don't need it)
+                await session.commit()
+                
+                print(f"Data fetched: {data[:5]}... (total {len(data)} rows)")
                 
                 return {
                     "success": True,
-                    "row_count": len(result),
-                    "columns": list(result[0].keys()) if result and isinstance(result[0], dict) else [],
-                    "first_row_type": str(type(result[0])) if result else None
+                    "data": data,
+                    "row_count": len(data),
+                    "columns": list(result.keys()) if rows else [],
+                    "query": query,
+                    "execution_time_ms": 0  # You can add timing if needed
                 }
-            else:
-                return {"success": True, "row_count": 0, "columns": []}
-                    
-        except Exception as e:
-            logger.error(f"Test query failed: {e}")
+                
+        except asyncio.TimeoutError:
+            logger.error(f"⏰ Query timeout after {self.query_timeout} seconds")
             return {
                 "success": False,
-                "error": str(e),
-                "error_type": type(e).__name__
+                "error": f"Query timeout after {self.query_timeout} seconds",
+                "data": [],
+                "row_count": 0
             }
+            
+        except (SQLAlchemyError, OperationalError, SQLTimeoutError) as e:
+            logger.error(f"❌ Database error: {str(e)}")
+            
+            # Mark connection as failed if it's a connection issue
+            if "connection" in str(e).lower() or "timeout" in str(e).lower():
+                self.connection_state.is_connected = False
+                self.connection_state.connection_failures += 1
+                
+            return {
+                "success": False,
+                "error": f"Database error: {str(e)}",
+                "data": [],
+                "row_count": 0
+            }
+            
+        except Exception as e:
+            logger.error(f"❌ Unexpected error: {str(e)}")
+            return {
+                "success": False,
+                "error": f"Unexpected error: {str(e)}",
+                "data": [],
+                "row_count": 0
+            }
+    
+    async def health_check(self) -> Dict[str, Any]:
+        """Check database connection health"""
+        try:
+            result = await self.execute_query("SELECT 1 as health_check")
+            if result["success"]:
+                return {
+                    "status": "healthy",
+                    "connected": True,
+                    "pool_size": self.engine.pool.size() if self.engine else 0,
+                    "pool_checked_out": self.engine.pool.checkedout() if self.engine else 0,
+                    "connection_failures": self.connection_state.connection_failures,
+                    "last_error": self.connection_state.last_error
+                }
+            else:
+                return {
+                    "status": "unhealthy",
+                    "connected": False,
+                    "error": result["error"],
+                    "connection_failures": self.connection_state.connection_failures
+                }
+        except Exception as e:
+            return {
+                "status": "error",
+                "connected": False,
+                "error": str(e),
+                "connection_failures": self.connection_state.connection_failures
+            }
+    
+    async def get_table_info(self, table_name: str) -> Dict[str, Any]:
+        """Get table information"""
+        if table_name in self.tables_cache:
+            return {
+                "success": True,
+                "table_name": table_name,
+                "columns": self.tables_cache[table_name]["columns"]
+            }
+        
+        # If not cached, query the database
+        try:
+            query = """
+            SELECT column_name, data_type, is_nullable
+            FROM information_schema.columns 
+            WHERE table_name = :table_name
+            ORDER BY ordinal_position;
+            """
+            result = await self.execute_query(query, {"table_name": table_name})
+            
+            if result["success"]:
+                return {
+                    "success": True,
+                    "table_name": table_name,
+                    "columns": [row["column_name"] for row in result["data"]],
+                    "schema": result["data"]
+                }
+            else:
+                return {"success": False, "error": result["error"]}
+                
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+    
+    async def cleanup(self):
+        """Clean up database connections"""
+        async with self._lock:
+            if self.engine:
+                await self.engine.dispose()
+                self.connection_state.is_connected = False
+                self.connection_state.engine_created = False
+                logger.info("✅ PostgreSQL connections cleaned up")
 
-# Global database manager instance
-db_manager = None
+# Global instance
+postgresql_fallback = PostgreSQLFallbackManager()
 
-async def get_db_manager() -> DatabaseManager:
-    """Get or create the global database manager instance."""
-    global db_manager
-    if db_manager is None:
-        db_manager = DatabaseManager()
-        await db_manager._ensure_mcp_connected()
-    return db_manager
+# Function tools for the fallback agent
+@function_tool 
+async def execute_sql_query(request: SQLQueryRequest) -> SQLQueryResponse:
+    """
+    Execute a SQL query using the PostgreSQL fallback system
+    """
+    try:
+        result = await postgresql_fallback.execute_query(request.query)
+        
+        return SQLQueryResponse(
+            success=result["success"],
+            data=result["data"],
+            row_count=result["row_count"],
+            columns=result.get("columns", []),
+            query=request.query,
+            execution_time_ms=result.get("execution_time_ms", 0),
+            error=result.get("error")
+        )
+    except Exception as e:
+        return SQLQueryResponse(
+            success=False,
+            data=[],
+            row_count=0,
+            columns=[],
+            query=request.query,
+            execution_time_ms=0,
+            error=str(e)
+        )
 
-async def close_db_manager():
-    """Close the global database manager instance."""
-    global db_manager
-    if db_manager is not None:
-        await db_manager.close()
-        db_manager = None
+@function_tool
+async def get_database_health() -> Dict[str, Any]:
+    """
+    Get database connection health status
+    """
+    return await postgresql_fallback.health_check()
+
+@function_tool
+async def get_table_schema(table_name: str) -> Dict[str, Any]:
+    """
+    Get table schema information
+    """
+    return await postgresql_fallback.get_table_info(table_name)
+
+
+async def get_mcp_server():
+        """Get or initialize the MCP server instance with fallback to direct DB."""
+        global mcp_server, use_mcp
+        
+        if not use_mcp:
+            return None
+            
+        if mcp_server is None:
+            max_retries = 2
+            for attempt in range(max_retries):
+                try:
+                    os.environ["OPENAI_API_KEY"] = config.OPENAI_API_KEY
+                    supabase_url = config.SUPABASE_URL
+                    
+                    mcp_server = MCPServerStdio(
+                        params={
+                            "command": "npx",
+                            "args": ["-y", "@modelcontextprotocol/server-postgres", supabase_url],
+                        },
+                        cache_tools_list=True,
+                    )
+                    
+                    await asyncio.wait_for(mcp_server.__aenter__(), timeout=30.0)
+                    return mcp_server
+                    
+                except (asyncio.TimeoutError, Exception) as e:
+                    if mcp_server is not None:
+                        try:
+                            await mcp_server.__aexit__(None, None, None)
+                        except:
+                            pass
+                        mcp_server = None
+                    if attempt == max_retries - 1:
+                        use_mcp = False
+                        return None
+                    else:
+                        await asyncio.sleep(2)
+        return mcp_server
+    
+
+def set_mcp_enabled(enabled: bool):
+    """Enable or disable MCP usage."""
+    global use_mcp, mcp_server
+    use_mcp = enabled
+    if not enabled and mcp_server:
+        asyncio.create_task(cleanup_mcp_server())
+
+
+async def cleanup_mcp_server():
+    """Cleanup the MCP server connection."""
+    global mcp_server
+    if mcp_server is not None:
+        try:
+            await mcp_server.__aexit__(None, None, None)
+        except Exception as e:
+            pass
+        finally:
+            mcp_server = None
+
+async def check_mcp_tools(mcp_instance):
+    """Check if MCP tools are available and working."""
+    if not mcp_instance:
+        return False
+    
+    try:
+        tools = getattr(mcp_instance, 'list_tools', None)
+        if tools:
+            tool_list = await tools()
+            return len(tool_list) > 0
+    except Exception as e:
+        return False
+    
+    return True
+
+# Updated database agent with fallback capability
+async def get_database_agent_with_fallback():
+    """
+    Get database agent with MCP and PostgreSQL fallback
+    """
+    mcp_instance = await get_mcp_server()
+    
+    # Try MCP first
+    if mcp_instance and await check_mcp_tools(mcp_instance):
+        print("✅ Using MCP server for database queries")
+        return Agent[FinanceContext](
+            name="DatabaseAgent",
+            instructions="""
+            # Political Trading Financial Analyst Assistant - MCP Mode
+            MUST QUERY DATABASE ALWAYS.
+                
+                USE TOOLS ALWAYS
+                
+                RESPONSE WITH THE DATA FETCHED FROM THE DATABASE IN A FORMATED MANNER
+
+                **Available Tools**:
+                - execute_sql_query: Execute SQL queries directly
+                - get_database_health: Check connection health
+                - get_table_schema: Get table information
+                
+                **Database Schema & Data Sources**:
+                
+                # View Structures with Data Types
+
+                DATA SOURCE 1:
+                ## v_financial_summary_enhanced
+                - politician_name: `text`
+                - name_as_disclosure: `character varying(255)`
+                - politician_status: `character varying(255)`
+                - state: `character varying(255)`
+                - district: `character varying(255)`
+                - chamber: `text`
+                - filing_type: `character varying(255)`
+                - filing_year: `character varying(255)`
+                - filed_date: `timestamp with time zone`
+                - filer_name: `character varying(255)`
+                - transaction_date: `date`
+                - notification_date: `date`
+                - owner: `character varying(255)`
+                - ticker: `character varying(255)`
+                - asset_name: `text`
+                - asset_type: `character varying(255)`
+                - transaction_type: `text`
+                - original_amount: `character varying(255)`
+                - starting_amount: `text`
+                - ending_amount: `text`
+                - capital_gain_over_200: `text`
+                - transaction_description: `text`
+                - transaction_category: `text`
+                - transaction_units: `integer`
+                - financial_institution: `text`
+                - record_created_at: `timestamp with time zone`
+                - record_updated_at: `timestamp with time zone`
+
+                DATA SOURCE 2:
+                ## app_relevant_data
+                - politician_id: `bigint`
+                - politician_name: `character varying(255)`
+                - report_id: `bigint`
+                - chamber: `character varying(255)`
+                - report_type: `character varying(255)`
+                - report_url: `character varying(255)`
+                - filed_date: `timestamp with time zone`
+                - is_report_scraped: `boolean`
+                - transaction_id: `bigint`
+                - transaction_date: `date`
+                - owner: `character varying(255)`
+                - ticker: `character varying(255)`
+                - asset_name: `text`
+                - asset_type: `character varying(255)`
+                - transaction_type: `character varying(255)`
+                - starting_amount: `character varying(255)`
+                - ending_amount: `character varying(255)`
+
+                **QUERY PROTOCOL**:
+                1. Always query both data sources (app_relevant_data AND v_financial_summary_enhanced)
+                2. Use execute_sql_query tool for each query
+                3. Try multiple search variations if first query returns no results
+                4. For v_financial_summary_enhanced, remember to CAST amount fields: CAST(starting_amount AS NUMERIC)
+
+                **Example Usage**:
+                ```python
+                # Query Senate data
+                senate_query = SQLQueryRequest(
+                    query="SELECT politician_name, asset_name, transaction_type, starting_amount, ending_amount FROM app_relevant_data WHERE politician_name ILIKE '%Pelosi%' ORDER BY transaction_date DESC LIMIT 10"
+                )
+                senate_result = await execute_sql_query(senate_query)
+
+                # Query House data  
+                house_query = SQLQueryRequest(
+                    query="SELECT politician_name, asset_name, transaction_type, CAST(starting_amount AS NUMERIC) as starting_amount FROM v_financial_summary_enhanced WHERE politician_name ILIKE '%Pelosi%' ORDER BY transaction_date DESC LIMIT 10"
+                )
+                house_result = await execute_sql_query(house_query)
+                ```
+            """,
+            mcp_servers=[mcp_instance],
+            tools=[get_current_date],
+            model=config.DEFAULT_MODEL,
+            # model_settings=ModelSettings(
+            #     tool_choice="mcp_instance",
+            # )
+        )
+    else:
+        # Initialize PostgreSQL fallback
+        print("🔄 MCP not available, initializing PostgreSQL fallback...")
+        fallback_ready = await postgresql_fallback.initialize()
+        
+        if fallback_ready:
+            print("✅ Using PostgreSQL fallback for database queries")
+            return Agent[FinanceContext](
+                name="DatabaseAgent",
+                instructions="""
+                # Political Trading Financial Analyst Assistant
+
+                MUST QUERY DATABASE ALWAYS.
+                
+                USE TOOLS ALWAYS
+
+                RESPONSE WITH THE DATA FETCHED FROM THE DATABASE IN A FORMATTED MANNER
+
+                **Available Tools**:
+                - execute_sql_query: Execute SQL queries directly
+                - get_database_health: Check connection health
+                - get_table_schema: Get table information
+                
+                **Database Schema & Data Sources**:
+                
+                # View Structures with Data Types
+
+                DATA SOURCE 1:
+                ## v_financial_summary_enhanced
+                - politician_name: `text`
+                - name_as_disclosure: `character varying(255)`
+                - politician_status: `character varying(255)`
+                - state: `character varying(255)`
+                - district: `character varying(255)`
+                - chamber: `text`
+                - filing_type: `character varying(255)`
+                - filing_year: `character varying(255)`
+                - filed_date: `timestamp with time zone`
+                - filer_name: `character varying(255)`
+                - transaction_date: `date`
+                - notification_date: `date`
+                - owner: `character varying(255)`
+                - ticker: `character varying(255)`
+                - asset_name: `text`
+                - asset_type: `character varying(255)`
+                - transaction_type: `text`
+                - original_amount: `character varying(255)`
+                - starting_amount: `text`
+                - ending_amount: `text`
+                - capital_gain_over_200: `text`
+                - transaction_description: `text`
+                - transaction_category: `text`
+                - transaction_units: `integer`
+                - financial_institution: `text`
+                - record_created_at: `timestamp with time zone`
+                - record_updated_at: `timestamp with time zone`
+
+                DATA SOURCE 2:
+                ## app_relevant_data
+                - politician_id: `bigint`
+                - politician_name: `character varying(255)`
+                - report_id: `bigint`
+                - chamber: `character varying(255)`
+                - report_type: `character varying(255)`
+                - report_url: `character varying(255)`
+                - filed_date: `timestamp with time zone`
+                - is_report_scraped: `boolean`
+                - transaction_id: `bigint`
+                - transaction_date: `date`
+                - owner: `character varying(255)`
+                - ticker: `character varying(255)`
+                - asset_name: `text`
+                - asset_type: `character varying(255)`
+                - transaction_type: `character varying(255)`
+                - starting_amount: `character varying(255)`
+                - ending_amount: `character varying(255)`
+
+                **QUERY PROTOCOL**:
+                1. Always query both data sources (app_relevant_data AND v_financial_summary_enhanced)
+                2. Use execute_sql_query tool for each query
+                3. Try multiple search variations if first query returns no results
+                4. For v_financial_summary_enhanced, remember to CAST amount fields: CAST(starting_amount AS NUMERIC)
+
+                **Example Usage**:
+                ```python
+                # Query Senate data
+                senate_query = SQLQueryRequest(
+                    query="SELECT politician_name, asset_name, transaction_type, starting_amount, ending_amount FROM app_relevant_data WHERE politician_name ILIKE '%Pelosi%' ORDER BY transaction_date DESC LIMIT 10"
+                )
+                senate_result = await execute_sql_query(senate_query)
+
+                # Query House data  
+                house_query = SQLQueryRequest(
+                    query="SELECT politician_name, asset_name, transaction_type, CAST(starting_amount AS NUMERIC) as starting_amount FROM v_financial_summary_enhanced WHERE politician_name ILIKE '%Pelosi%' ORDER BY transaction_date DESC LIMIT 10"
+                )
+                house_result = await execute_sql_query(house_query)
+                ```
+                """,
+                tools=[execute_sql_query, get_current_date],
+                model=config.DEFAULT_MODEL,
+                model_settings=ModelSettings(
+                tool_choice="required"
+            )
+            )
+        else:
+            print("❌ Both MCP and PostgreSQL fallback failed")
+            return Agent[FinanceContext](
+                name="DatabaseAgent",
+                instructions="""
+                Both primary (MCP) and fallback (PostgreSQL) database connections are unavailable.
+                
+                Please respond with: "I apologize, but the financial database is currently unavailable. 
+                Both the primary and backup database connections are experiencing issues. 
+                Please try your query again in a few minutes."
+                """,
+                tools=[get_current_date],
+                model=config.DEFAULT_MODEL,
+            )
+
+# Integration with existing system
+async def get_database_agent():
+    """Updated version of get_database_agent with fallback"""
+    return await get_database_agent_with_fallback()
+
+# Health check endpoint for monitoring
+async def database_system_health() -> Dict[str, Any]:
+    """
+    Comprehensive health check for both MCP and PostgreSQL systems
+    """
+    health_status = {
+        "timestamp": datetime.now().isoformat(),
+        "mcp_status": "unknown",
+        "postgresql_status": "unknown",
+        "recommended_mode": "unknown"
+    }
+    
+    # Check MCP
+    try:
+        mcp_instance = await get_mcp_server()
+        if mcp_instance and await check_mcp_tools(mcp_instance):
+            health_status["mcp_status"] = "healthy"
+        else:
+            health_status["mcp_status"] = "unavailable"
+    except Exception as e:
+        health_status["mcp_status"] = f"error: {str(e)}"
+    
+    # Check PostgreSQL
+    pg_health = await postgresql_fallback.health_check()
+    health_status["postgresql_status"] = pg_health["status"]
+    health_status["postgresql_details"] = pg_health
+    
+    # Recommend mode
+    if health_status["mcp_status"] == "healthy":
+        health_status["recommended_mode"] = "mcp"
+    elif health_status["postgresql_status"] == "healthy":
+        health_status["recommended_mode"] = "postgresql_fallback"
+    else:
+        health_status["recommended_mode"] = "none_available"
+    
+    return health_status

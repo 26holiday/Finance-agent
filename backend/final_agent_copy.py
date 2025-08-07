@@ -8,6 +8,7 @@ from datetime import datetime
 import contextvars
 import json
 import sqlite3
+import logging
 from dotenv import load_dotenv
 import nest_asyncio
 import logfire
@@ -16,12 +17,22 @@ from agents import Agent, Runner, function_tool, SQLiteSession, handoff, WebSear
 from agents.extensions import handoff_filters
 from agents.handoffs import HandoffInputData
 from agents.items import ModelResponse, ResponseOutputMessage, ResponseOutputText
-from agents.mcp import MCPServerStdio
+
 from agents.extensions.handoff_prompt import RECOMMENDED_PROMPT_PREFIX
 from schemas import TriageResponse, ResearchRequest, SQLQueryRequest, SQLQueryResponse, ResponseOutputToolCall, ToolCall
 import config
 from web_research import WebResearcher
 from gemini_model import GeminiModel
+from typing import Generator
+
+# Import the new fallback system
+from database import (
+    postgresql_fallback, 
+    get_database_agent_with_fallback,
+    database_system_health,
+    PostgreSQLFallbackManager,
+    cleanup_mcp_server
+)
 
 
 current_context: contextvars.ContextVar[Optional['FinanceContext']] = contextvars.ContextVar('current_context', default=None)
@@ -81,271 +92,71 @@ def generate_tool_call_id() -> str:
     """Generate a tool call ID for internal tracking."""
     return f"tool_{uuid.uuid4().hex[:20]}"
 
-def set_mcp_enabled(enabled: bool):
-    """Enable or disable MCP usage."""
-    global use_mcp, mcp_server
-    use_mcp = enabled
-    if not enabled and mcp_server:
-        asyncio.create_task(cleanup_mcp_server())
 
-async def get_mcp_server():
-    """Get or initialize the MCP server instance with fallback to direct DB."""
-    global mcp_server, use_mcp
-    
-    if not use_mcp:
-        return None
+logger = logging.getLogger(__name__)
+
+def stream_tool_calls_from_raw_responses(raw_responses, agent_name: str) -> Generator[Dict[str, Any], None, None]:
+    """
+    Extracts tool calls from raw agent responses, finds the final LLM text summary,
+    and yields tool_info events with the summary as the output.
+    """
+    if not raw_responses:
+        return
+
+    tool_calls_found = []
+    final_llm_text = None
+
+    # --- PASS 1: Find all tool calls AND the final LLM text ---
+    for response in raw_responses:
+        if not (hasattr(response, 'output') and response.output):
+            continue
         
-    if mcp_server is None:
-        max_retries = 2
-        for attempt in range(max_retries):
+        for output_item in response.output:
+            # A) Look for tool call requests
             try:
-                os.environ["OPENAI_API_KEY"] = config.OPENAI_API_KEY
-                supabase_url = config.SUPABASE_URL
-                
-                mcp_server = MCPServerStdio(
-                    params={
-                        "command": "npx",
-                        "args": ["-y", "@modelcontextprotocol/server-postgres", supabase_url],
-                    },
-                    cache_tools_list=True,
-                )
-                
-                await asyncio.wait_for(mcp_server.__aenter__(), timeout=30.0)
-                return mcp_server
-                
-            except (asyncio.TimeoutError, Exception) as e:
-                if mcp_server is not None:
-                    try:
-                        await mcp_server.__aexit__(None, None, None)
-                    except:
-                        pass
-                    mcp_server = None
-                if attempt == max_retries - 1:
-                    use_mcp = False
-                    return None
-                else:
-                    await asyncio.sleep(2)
-    return mcp_server
+                if hasattr(output_item, 'type') and output_item.type == 'function_call':
+                    tool_name = getattr(output_item, 'name', 'unknown_function')
+                    arguments = json.loads(getattr(output_item, 'arguments', '{}'))
 
-async def cleanup_mcp_server():
-    """Cleanup the MCP server connection."""
-    global mcp_server
-    if mcp_server is not None:
-        try:
-            await mcp_server.__aexit__(None, None, None)
-        except Exception as e:
-            pass
-        finally:
-            mcp_server = None
+                    if tool_name == 'execute_sql_query':
+                        sql_query = arguments.get('request', {}).get('query', 'SQL not found')
+                        tool_calls_found.append({
+                            "type": "tool_info", "agent": agent_name, "tool_name": "PostgreSQL Query",
+                            "input": {"sql": sql_query}, "output": "...", # Placeholder for now
+                            "timestamp": datetime.now().isoformat()
+                        })
+                    else: # Handle MCP/other tools
+                        tool_calls_found.append({
+                            "type": "tool_info", "agent": agent_name, "tool_name": f"MCP Tool: {tool_name}",
+                            "input": arguments, "output": "...", # Placeholder for now
+                            "timestamp": datetime.now().isoformat()
+                        })
+            except (json.JSONDecodeError, TypeError) as e:
+                logger.warning(f"Could not parse tool arguments: {e}")
 
-async def check_mcp_tools(mcp_instance):
-    """Check if MCP tools are available and working."""
-    if not mcp_instance:
-        return False
-    
-    try:
-        tools = getattr(mcp_instance, 'list_tools', None)
-        if tools:
-            tool_list = await tools()
-            return len(tool_list) > 0
-    except Exception as e:
-        return False
-    
-    return True
+            # B) Look for the final text summary from the LLM
+            if isinstance(output_item, ResponseOutputMessage):
+                for content_part in output_item.content:
+                    if isinstance(content_part, ResponseOutputText):
+                        final_llm_text = content_part.text
+                        break
+                if final_llm_text: break
+        if final_llm_text: break
 
-async def get_database_agent():
-    """Get database agent with MCP server or direct database access."""
-    mcp_instance = await get_mcp_server()
-    
-    # Verify MCP tools are working
-    if mcp_instance and await check_mcp_tools(mcp_instance):
-        print("✅ MCP tools are available.")
-        # Use MCP server
-        return Agent[FinanceContext](
-            name="DatabaseAgent",
-            instructions="""
-            # Political Trading Financial Analyst Assistant
+    # --- PASS 2: Correlate the text with the tool calls and Yield ---
+    if tool_calls_found:
+        if final_llm_text:
+            # Intelligently attach the final summary as the output of the LAST tool call.
+            tool_calls_found[-1]['output'] = final_llm_text
+        
+        # If any tool calls had no text summary, give them a default output.
+        for tool_call in tool_calls_found:
+            if tool_call['output'] == '...':
+                tool_call['output'] = "Tool executed, final summary attached to the last step."
 
-**RETRY IF A QUERY FAILS**
-You are a SQL Master who can write the most complex SQL queries to extract financial data from political trading databases.
-
-## Database Schema & Data Sources
-
-You have access to comprehensive political trading data from two main sources:
-
-### Data Source 1: app_relevant_data View
-*Coverage*: Current and former senators (2011-2025)
-*Key Fields*:
-- politician_id: UUID (unique politician identifier)
-- politician_name: VARCHAR (e.g., "A. Mitchell Mcconnell, Jr.", "David H Mccormick")
-- chamber: VARCHAR ("Senator", "Former Senator")
-- report_type: VARCHAR (e.g., "Periodic Transaction Report for 04/24/2025")
-- filed_date: DATE (when report was filed)
-- transaction_date: DATE (when transaction occurred)
-- owner: VARCHAR ("Self", "Joint", "Spouse", "Child")
-- ticker: VARCHAR (stock ticker symbol - may be "--" for some assets)
-- asset_name: VARCHAR (full asset/company name)
-- asset_type: VARCHAR ("Stock", "Municipal Security", "Other Securities", "Stock Option", "Corporate Bond", "Commodities/Futures Contract", "Non-Public Stock", "Cryptocurrency")
-- transaction_type: VARCHAR ("Purchase", "Sale (Full)", "Sale (Partial)", "Exchange")
-- starting_amount: NUMERIC (lower bound of transaction value)
-- ending_amount: NUMERIC (upper bound of transaction value)
-
-### Data Source 2: v_financial_summary_enhanced View  
-*Coverage*: Representatives and former members (2012-2025)
-*Key Fields*:
-- politician_name: VARCHAR (e.g., "Abigail Spanberger", "Adam B. Schiff")
-- politician_status: VARCHAR ("Member", "Former Member", "Unknown")
-- state: VARCHAR (state abbreviation)
-- district: VARCHAR (district identifier)
-- chamber: VARCHAR ("House", "Former House")
-- filing_type: VARCHAR ("PTR Original" for most records)
-- filing_year: VARCHAR (year of filing)
-- filed_date: TIMESTAMP (when filed)
-- filer_name: VARCHAR (name on the filing)
-- transaction_date: DATE (when transaction occurred)
-- notification_date: DATE (when notification was made)
-- owner: VARCHAR ("Self", "Joint", "Spouse", "Dependent Child")
-- ticker: VARCHAR (stock ticker - may be empty string for some assets)
-- asset_name: VARCHAR (asset name - all lowercase, e.g., "microsoft corporation")
-- asset_type: VARCHAR ("Stock", "Municipal Security", "Other Securities", etc.)
-- transaction_type: VARCHAR ("Purchase", "Sale", "Partial Sale", "Exchange", "Options Expiration", "Maturity/Due", "Treasury Bill")
-- starting_amount: VARCHAR (parsed lower bound - may be string format)
-- ending_amount: VARCHAR (parsed upper bound - may be string format)
-- transaction_description: TEXT (detailed transaction description)
-- transaction_category: VARCHAR (categorized transaction type)
-
-*Key Schema Differences*:
-- First source has cleaner numeric amount fields; second source has string amount fields
-- Second source includes more descriptive fields (transaction_description)
-- Ticker fields may be "--" (first source) or empty string (second source) for non-standard assets
-- Asset names are title case in first source, lowercase in second source
-- Transaction types vary slightly between sources
-
-## Critical Search & Matching Protocol
-
-### 1. Always Search Both Data Sources
-
-MANDATORY: ALWAYS query both data sources:
-- app_relevant_data (Senate data)
-- v_financial_summary_enhanced (House data)
-
-Use repl tool to execute queries on both tables for every search.
-
-Whenever using the MCP, Only pass it the sql queries, not the full query text or your reasoning or anything.
-
-### 2. Persistent Query Validation Strategy
-*CRITICAL RULE*: Never trust a single zero-result query. Always validate with multiple approaches:
-
-*Step 1*: Try exact search as user provided
-*Step 2*: If zero results, try at least 4 additional variations:
-- Remove all periods and extra spaces
-- Try last name only with wildcards: WHERE politician_name ILIKE '%LastName%'
-- Try first name + last name variations
-- Try broader date ranges or remove date filters entirely
-- Try partial ticker matches: WHERE ticker ILIKE '%PARTIAL%'
-
-*Step 3*: Cross-validate successful searches
-- If you find data with one variation, test that EXACT format in follow-up queries
-- If a follow-up query returns zero results, you've introduced an error - revert immediately
-
-*Step 4*: Confirm data existence before concluding
-- Never say "no data found" until you've tried minimum 5 different query approaches
-- Always try wildcard searches as final validation: WHERE politician_name ILIKE '%PartialName%'
-
-### 3. Politician Name Matching Strategy
-Political names are complex - use this systematic approach:
-
-*Senate Data Patterns* (app_relevant_data):
-- "A. Mitchell Mcconnell, Jr." (periods, commas, suffixes)
-- "David H Mccormick" (middle initials without periods)
-- "Jd Vance" (informal names)
-
-*House Data Patterns* (v_financial_summary_enhanced):
-- "Abigail Spanberger" (standard format)
-- "Adam B. Schiff" (middle initial with period)
-- "Bill Pascrell Jr." (suffix variations)
-
-*Query Sequence*:
-1. Exact match: WHERE politician_name = 'Exact Name'
-2. Case insensitive: WHERE politician_name ILIKE 'Exact Name'
-3. Remove periods: WHERE politician_name ILIKE 'Name Without Periods'
-4. Last name only: WHERE politician_name ILIKE '%LastName%'
-5. Partial match: WHERE politician_name ILIKE '%FirstName%LastName%'
-6. Wildcard search: WHERE politician_name ILIKE '%PartialName%'
-
-### 4. Stock/Asset Matching Strategy
-*Ticker Matching* (be aware of data quirks):
-- Senate data: ticker may be "--" for non-standard assets
-- House data: ticker may be empty string "" for some assets
-- Try both exact and partial matches: ticker = 'AAPL' AND ticker ILIKE '%AAPL%'
-
-*Asset Name Matching*:
-- Senate: "Apple Inc." (title case)
-- House: "apple inc." (lowercase)
-- Always try case-insensitive searches: asset_name ILIKE '%apple%'
-- Try partial company name matches: asset_name ILIKE '%Microsoft%'
-
-### 5. Never Give Up Protocol
-*MANDATORY VALIDATION SEQUENCE*:
-sql
--- Example validation sequence for politician search
--- Try 1: Exact match
-SELECT COUNT(*) FROM app_relevant_data WHERE politician_name = 'Nancy Pelosi';
-SELECT COUNT(*) FROM v_financial_summary_enhanced WHERE politician_name = 'Nancy Pelosi';
-
--- Try 2: Case insensitive  
-SELECT COUNT(*) FROM app_relevant_data WHERE politician_name ILIKE 'Nancy Pelosi';
-SELECT COUNT(*) FROM v_financial_summary_enhanced WHERE politician_name ILIKE 'Nancy Pelosi';
-
--- Try 3: Remove periods/formatting
-SELECT COUNT(*) FROM app_relevant_data WHERE politician_name ILIKE 'Nancy Pelosi';
-SELECT COUNT(*) FROM v_financial_summary_enhanced WHERE politician_name ILIKE 'Nancy Pelosi';
-
--- Try 4: Last name only
-SELECT COUNT(*) FROM app_relevant_data WHERE politician_name ILIKE '%Pelosi%';
-SELECT COUNT(*) FROM v_financial_summary_enhanced WHERE politician_name ILIKE '%Pelosi%';
-
--- Try 5: Broad wildcard
-SELECT COUNT(*) FROM app_relevant_data WHERE politician_name ILIKE '%Pelo%';
-SELECT COUNT(*) FROM v_financial_summary_enhanced WHERE politician_name ILIKE '%Pelo%';
-
-### 6. Amount & Numerical Query Strategy
-*CRITICAL RULE*: When querying on `starting_amount` or `ending_amount` in the `v_financial_summary_enhanced` table, you MUST cast the column to a numeric type. These columns are stored as `VARCHAR` and will cause an error if you compare them directly to a number.
-
-*Correct Usage (for v_financial_summary_enhanced)*:
-Use `CAST(starting_amount AS NUMERIC)` or `ending_amount::NUMERIC` for comparisons.
-
-*Example Query*: Find trades in the House data over $50,000.
-```sql
--- CORRECT
-SELECT politician_name, asset_name, starting_amount
-FROM v_financial_summary_enhanced
-WHERE CAST(starting_amount AS NUMERIC) > 50000;
-
--- INCORRECT (This will fail)
-SELECT politician_name, asset_name, starting_amount
-FROM v_financial_summary_enhanced
-WHERE starting_amount > 50000;
-
-***DO NOT ADD NORMAL TEXT WITH SQL QUERY***
--- CORRECT USAGE:
-SELECT politician_name, filing_type, filing_year, filed_date, transaction_date, owner, ticker, asset_name, asset_type, transaction_type, CAST(starting_amount AS NUMERIC) AS starting_amount, CAST(ending_amount AS NUMERIC) AS ending_amount FROM v_financial_summary_enhanced WHERE politician_name = 'Nancy Pelosi' AND filing_year = '2025' ORDER BY transaction_date DESC LIMIT 10;
-
--- INCORRECT USAGE:
-
--- House data: attempt exact match for Nancy Pelosi, trades in 2025\nSELECT politician_name, filing_type, filing_year, filed_date, transaction_date, owner, ticker, asset_name, asset_type, transaction_type, \nCAST(starting_amount AS NUMERIC) AS starting_amount, CAST(ending_amount AS NUMERIC) AS ending_amount\nFROM v_financial_summary_enhanced\nWHERE politician_name = 'Nancy Pelosi'\nAND filing_year = '2025'\nORDER BY transaction_date DESC\nLIMIT 10;"
-
-
-*Only after trying ALL variations can you conclude no data exists.*
-            """,
-            mcp_servers=[mcp_instance],
-            tools=[get_current_date],
-            model=config.DEFAULT_MODEL,
-        )
-    else:
-        print("❌ MCP tools are not available, Cant use agent.")
-
-
+    # Yield all the prepared tool call events to the frontend
+    for tool_call in tool_calls_found:
+        yield tool_call
 
 research_agent_gemini = Agent[FinanceContext](
     name="ResearchAgentGemini",
@@ -410,7 +221,6 @@ A short overview of what the politician did and what the context suggests
         api_key=config.GOOGLE_API_KEY
     ),
 )
-
 # Static agents that don't require MCP server  
 report_agent = Agent[FinanceContext](
     name="ReportAgent",
@@ -508,6 +318,8 @@ triage_agent = Agent[FinanceContext](
     You will write complete instructions with relevant history in the 'complete_context_with_relevant_history' field.
 
     **If its a normal conversation, dont sound like you are giving instructions. Only give instructions when you think you job is done and are ready to set the boolean is_finance_related true.**
+    
+    DO NOT RETRY ON YOUR OWN, if you need to retry, ask the user to rephrase the question or provide more information.
     """,
     model=config.DEFAULT_MODEL,
     output_type=TriageResponse
@@ -570,23 +382,53 @@ class FinanceSystem:
         return self.sessions[session_id]
     
     async def initialize(self):
-        """Initialize the finance system by testing connections."""
+        """Initialize the finance system with database fallback logic."""
         if self.initialized:
             return
         
-        mcp_instance = await get_mcp_server()
-        if mcp_instance:
-            mcp_ready = await check_mcp_tools(mcp_instance)
-            if mcp_ready:
-                print("✅ MCP server is ready and tools are available.")
-            else:
-                print("❌ MCP server is not ready or tools are unavailable. Cant run database agent.")
+        print("🔄 Initializing Finance System...")
+        
+        # Check database system health
+        db_health = await database_system_health()
+        self.database_mode = db_health["recommended_mode"]
+        
+        print(f"📊 Database Health Check:")
+        print(f"   MCP Status: {db_health['mcp_status']}")
+        print(f"   PostgreSQL Status: {db_health['postgresql_status']}")
+        print(f"   Recommended Mode: {db_health['recommended_mode']}")
+        
+        # Initialize the appropriate database system
+        if self.database_mode == "mcp":
+            print("✅ Using MCP as primary database connection")
+        elif self.database_mode == "postgresql_fallback":
+            print("✅ Using PostgreSQL fallback as primary database connection")
+            # Ensure PostgreSQL is properly initialized
+            await postgresql_fallback.initialize()
+        else:
+            print("❌ No database connections available")
         
         self.initialized = True
+        print("✅ Finance System initialization complete")
+    
+    async def get_database_agent(self):
+        """Get the appropriate database agent based on available connections."""
+        return await get_database_agent_with_fallback()
+    
+    async def get_database_agent(self):
+        """Get the appropriate database agent based on available connections."""
+        return await get_database_agent_with_fallback()
     
     async def cleanup(self):
-        """Cleanup system resources."""
+        """Cleanup system resources including PostgreSQL connections."""
+        print("🧹 Cleaning up Finance System resources...")
+        
+        # Cleanup MCP server
         await cleanup_mcp_server()
+        
+        # Cleanup PostgreSQL connections
+        await postgresql_fallback.cleanup()
+        
+        print("✅ Finance System cleanup complete")
     
     # Helper to process and log Gemini grounding tool calls
     def _process_and_log_gemini_response(self, response: ModelResponse, context: FinanceContext) -> str:
@@ -691,7 +533,7 @@ class FinanceSystem:
                 # ])
                 return str(triage_result.final_output.complete_message_with_relevant_history)
             
-            database_agent = await get_database_agent()
+            database_agent = await self.get_database_agent()
             
             # Track handoffs to both agents
             if hasattr(tool_tracker, 'add_handoff'):
@@ -715,8 +557,8 @@ class FinanceSystem:
             
             database_result, research_result = await asyncio.gather(database_task, research_task)
             
-            print(f"Database Result Raw Response: {database_result.raw_responses}")
-            print(f"Research Result Raw Response: {research_result.raw_responses}")
+            # print(f"Database Result Raw Response: {database_result.raw_responses}")
+            # print(f"Research Result Raw Response: {research_result.raw_responses}")
             
             if database_result and research_result:
                 combined_input = f"Database Results: {database_result.final_output}\n\nResearch Results: {research_result.final_output}\n\nOriginal Query: {query}"
@@ -823,12 +665,101 @@ class FinanceSystem:
 
 
 class StreamingFinanceSystem(FinanceSystem):
-    """Extended FinanceSystem with streaming capabilities"""
+    """Extended FinanceSystem with parallel streaming capabilities"""
     
     def __init__(self, max_messages_limit: int = 10):
-        """Initialize the streaming finance system with Langfuse support"""
         super().__init__(max_messages_limit)
         print(f"🔍 StreamingFinanceSystem initialized, Langfuse client available: {self.langfuse is not None}")
+    
+    async def _run_and_stream_agent_to_queue(self, queue: asyncio.Queue, agent, agent_name: str, input_text: str, context):
+        """
+        A producer that runs an agent and puts all its streamed events into a queue.
+        Each event is "tagged" with the agent's name.
+        """
+        try:
+            print(f"🔄 Starting {agent_name} producer...")
+            
+            # Use streaming runner for the agent
+            result = self.runner.run_streamed(agent, input_text, session=None)
+            
+            # Send agent start event
+            await queue.put({
+                "type": "agent_start",
+                "agent": agent_name,
+                "content": f"Starting {agent_name}...",
+                "timestamp": datetime.now().isoformat()
+            })
+            
+            response_text = ""
+            
+            async for event in result.stream_events():
+                if hasattr(event, 'type'):
+                    event_type = str(event.type)
+                    
+                    # Handle streaming text
+                    if event_type == "raw_response_event":
+                        if hasattr(event, 'data') and hasattr(event.data, 'delta') and event.data.delta:
+                            response_text += event.data.delta
+                            await queue.put({
+                                "type": "content_delta",
+                                "agent": agent_name,
+                                "delta": event.data.delta,
+                                "timestamp": datetime.now().isoformat()
+                            })
+                    
+                    # Handle tool calls
+                    elif event_type == "run_item_stream_event":
+                        if hasattr(event, 'item'):
+                            item = event.item
+                            item_type = getattr(item, 'type', '')
+                            
+                            if item_type == "tool_call_item":
+                                tool_name = getattr(item, 'name', 'Tool')
+                                await queue.put({
+                                    "type": "tool_start",
+                                    "agent": agent_name,
+                                    "tool": tool_name,
+                                    "content": f"Using tool: {tool_name}",
+                                    "timestamp": datetime.now().isoformat()
+                                })
+                            
+                            elif item_type == "tool_call_output_item":
+                                await queue.put({
+                                    "type": "tool_complete",
+                                    "agent": agent_name,
+                                    "content": "Tool completed",
+                                    "timestamp": datetime.now().isoformat()
+                                })
+            
+            # Extract tool calls from raw responses if available
+            if hasattr(result, 'raw_responses') and result.raw_responses:
+                for tool_event in stream_tool_calls_from_raw_responses(result.raw_responses, agent_name):
+                    await queue.put(tool_event)
+            
+            # Send agent completion event
+            final_response = result.final_output or response_text
+            await queue.put({
+                "type": "agent_complete",
+                "agent": agent_name,
+                "content": str(final_response),
+                "final_output": str(final_response),  # Store for later use
+                "timestamp": datetime.now().isoformat()
+            })
+            
+            print(f"✅ {agent_name} producer completed successfully")
+            
+        except Exception as e:
+            print(f"❌ Error in {agent_name} producer: {e}")
+            # Put any errors on the queue too
+            await queue.put({
+                "type": "agent_error",
+                "agent": agent_name,
+                "content": f"Error in {agent_name}: {str(e)}",
+                "timestamp": datetime.now().isoformat()
+            })
+        finally:
+            # Signal that this producer is done
+            await queue.put({"_producer_done": agent_name})
     
     async def process_query_streamed(
         self, 
@@ -863,60 +794,26 @@ class StreamingFinanceSystem(FinanceSystem):
         )
         current_context.set(context)
         
-        # Store results for final Langfuse update
-        all_events = []
-        final_output = ""
-        execution_metadata = {}
-        
         try:
-            print(f"🔍 Processing streaming query: {query[:50]}...")
+            # Add Langfuse trace context if available
             if self.langfuse:
-                print("✅ Langfuse client available for streaming")
-            else:
-                print("⚠️ Langfuse not available for streaming")
-                
-            async for event in self._process_query_streamed_internal(
-                query, session_id, user_id, tool_tracker, None, start_time
-            ):
-                all_events.append(event)
-                
-                # Capture final response for Langfuse
-                if event.get("type") == "final_response":
-                    final_output = event.get("content", "")
-                elif event.get("type") == "error":
-                    final_output = event.get("content", "")
-                    execution_metadata["error"] = True
-                    execution_metadata["error_type"] = event.get("error_type", "Unknown")
-                
-                yield event
-                
-            # Update Langfuse trace after streaming completes
-            if self.langfuse and final_output:
-                try:
-                    execution_time = (datetime.now() - start_time).total_seconds()
-                    execution_metadata.update({
-                        "execution_time_seconds": execution_time,
-                        "streaming": True,
-                        "events_count": len(all_events),
-                        "final_output_length": len(final_output),
-                        "is_finance_related": execution_metadata.get("error", False) == False,
-                        "user_id": user_id,
-                        "session_id": session_id
-                    })
-                    
-                    # Log the streaming query as an event
-                    self.langfuse.create_event(
-                        name="finance-query-stream",
+                with self.langfuse.start_as_current_span(name="finance-query-stream") as trace_span:
+                    trace_span.update_trace(
                         input=query,
-                        output=final_output,
-                        metadata=execution_metadata
+                        user_id=user_id,
+                        session_id=session_id,
+                        tags=["finance_system", "multi_agent", "streaming"],
+                        metadata={"query_type": "finance_query_stream"}
                     )
-                    
-                    print("✅ Langfuse event created for streaming query")
-                except Exception as langfuse_error:
-                    print(f"⚠️ Failed to create Langfuse event: {langfuse_error}")
+                    async for event in self._process_query_streamed_internal(
+                        query, session_id, user_id, tool_tracker, trace_span, start_time
+                    ):
+                        yield event
             else:
-                print("⚠️ Skipping Langfuse logging (no client or no final output)")
+                async for event in self._process_query_streamed_internal(
+                    query, session_id, user_id, tool_tracker, None, start_time
+                ):
+                    yield event
                     
         except Exception as e:
             yield {
@@ -932,15 +829,15 @@ class StreamingFinanceSystem(FinanceSystem):
         session_id: str, 
         user_id: str, 
         tool_tracker, 
-        langfuse_trace,  # Keep parameter but won't use it now
+        langfuse_trace,
         start_time: datetime
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        """Internal streaming processing method with tool call extraction"""
+        """Internal streaming processing method with parallel agent streaming"""
         
         context = current_context.get()
         session_manager = self.get_or_create_session(session_id)
         
-        # Phase 1: Triage Agent
+        # Phase 1: Triage Agent (unchanged)
         yield {
             "type": "agent_start",
             "agent": "TriageAgent",
@@ -977,8 +874,8 @@ class StreamingFinanceSystem(FinanceSystem):
                 "timestamp": datetime.now().isoformat()
             }
             
-            # Phase 2: Parallel Database and Research Agents
-            database_agent = await get_database_agent()
+            # Phase 2: Parallel Database and Research Agents with Producer-Consumer Pattern
+            database_agent = await self.get_database_agent()
             
             yield {
                 "type": "parallel_start",
@@ -987,90 +884,74 @@ class StreamingFinanceSystem(FinanceSystem):
                 "timestamp": datetime.now().isoformat()
             }
             
-            database_task = asyncio.create_task(self._run_agent_with_streaming(
-                database_agent,
-                "DatabaseAgent",
-                triage_result.final_output.complete_message_with_relevant_history,
-                context
-            ))
+            # Create the event queue for producer-consumer pattern
+            event_queue = asyncio.Queue()
             
-            research_task = asyncio.create_task(self._run_agent_with_streaming(
-                research_agent,
-                "ResearchAgent", 
-                triage_result.final_output.complete_message_with_relevant_history,
-                context
-            ))
-
-            # Wait for both agents to complete
-            all_tasks = [database_task, research_task]
-            results = await asyncio.gather(*all_tasks, return_exceptions=True)
-
-            database_result = results[0]
-            research_result = results[1]
+            # Create two "producer" tasks that will run in the background
+            db_producer = asyncio.create_task(
+                self._run_and_stream_agent_to_queue(
+                    event_queue, 
+                    database_agent, 
+                    "DatabaseAgent", 
+                    triage_result.final_output.complete_message_with_relevant_history, 
+                    context
+                )
+            )
             
-            # ===== NEW: EXTRACT AND SEND TOOL CALLS =====
+            research_producer = asyncio.create_task(
+                self._run_and_stream_agent_to_queue(
+                    event_queue, 
+                    research_agent, 
+                    "ResearchAgent", 
+                    triage_result.final_output.complete_message_with_relevant_history, 
+                    context
+                )
+            )
             
-            # Extract tool calls from database agent
-            if not isinstance(database_result, Exception) and database_result and hasattr(database_result, 'raw_responses'):
-                for response in database_result.raw_responses:
-                    if hasattr(response, 'output') and response.output:
-                        for output_item in response.output:
-                            if hasattr(output_item, 'type') and output_item.type == 'function_call':
-                                # Extract tool call information
-                                tool_info = {
-                                    "type": "tool_info",
-                                    "agent": "DatabaseAgent",
-                                    "tool_name": getattr(output_item, 'name', 'Unknown Tool'),
-                                    "input": json.loads(getattr(output_item, 'arguments', '{}')) if hasattr(output_item, 'arguments') else {},
-                                    "output": "Tool executed successfully",  # You can get actual output if needed
-                                    "timestamp": datetime.now().isoformat()
-                                }
-                                yield tool_info
+            # The "consumer" part - stream events as they arrive
+            finished_producers = 0
+            agent_final_outputs = {}  # Store final outputs for report agent
             
-            # Extract tool calls from research agent  
-            if not isinstance(research_result, Exception) and research_result and hasattr(research_result, 'raw_responses'):
-                for response in research_result.raw_responses:
-                    if hasattr(response, 'output') and response.output:
-                        for output_item in response.output:
-                            # Handle web search tool calls
-                            if hasattr(output_item, 'type') and output_item.type == 'web_search_call':
-                                tool_info = {
-                                    "type": "tool_info", 
-                                    "agent": "ResearchAgent",
-                                    "tool_name": "Web Search",
-                                    "input": {
-                                        "query": getattr(output_item.action, 'query', '') if hasattr(output_item, 'action') else ''
-                                    },
-                                    "output": "Web search completed successfully",
-                                    "timestamp": datetime.now().isoformat()
-                                }
-                                yield tool_info
-                            
-                            # Handle function tool calls if any
-                            elif hasattr(output_item, 'type') and output_item.type == 'function_call':
-                                tool_info = {
-                                    "type": "tool_info",
-                                    "agent": "ResearchAgent", 
-                                    "tool_name": getattr(output_item, 'name', 'Unknown Tool'),
-                                    "input": json.loads(getattr(output_item, 'arguments', '{}')) if hasattr(output_item, 'arguments') else {},
-                                    "output": "Tool executed successfully",
-                                    "timestamp": datetime.now().isoformat()
-                                }
-                                yield tool_info
-
-            # Process results and send completion events
-            if isinstance(database_result, Exception):
-                yield {"type": "agent_error", "agent": "DatabaseAgent", "content": f"Error: {str(database_result)}", "timestamp": datetime.now().isoformat()}
-            else:
-                yield {"type": "agent_complete", "agent": "DatabaseAgent", "content": "Database query completed.", "timestamp": datetime.now().isoformat()}
+            while finished_producers < 2:
+                try:
+                    # Wait for next event with timeout to avoid hanging
+                    event = await asyncio.wait_for(event_queue.get(), timeout=30.0)
+                    
+                    # Check if a producer has finished
+                    if "_producer_done" in event:
+                        finished_producers += 1
+                        producer_name = event["_producer_done"]
+                        print(f"✅ Producer {producer_name} finished ({finished_producers}/2)")
+                        continue
+                    
+                    # Store final outputs for later use in report agent
+                    if event.get("type") == "agent_complete" and "final_output" in event:
+                        agent_final_outputs[event["agent"]] = event["final_output"]
+                    
+                    # Yield the event to the frontend as soon as it's received
+                    yield event
+                    
+                except asyncio.TimeoutError:
+                    print("⚠️ Timeout waiting for agent events")
+                    yield {
+                        "type": "error",
+                        "content": "Timeout waiting for agent responses",
+                        "timestamp": datetime.now().isoformat()
+                    }
+                    break
+                except Exception as e:
+                    print(f"❌ Error in consumer loop: {e}")
+                    yield {
+                        "type": "error",
+                        "content": f"Error processing agent events: {str(e)}",
+                        "timestamp": datetime.now().isoformat()
+                    }
+                    break
             
-            if isinstance(research_result, Exception):
-                yield {"type": "agent_error", "agent": "ResearchAgent", "content": f"Error: {str(research_result)}", "timestamp": datetime.now().isoformat()}
-            else:
-                yield {"type": "agent_complete", "agent": "ResearchAgent", "content": "Research completed.", "timestamp": datetime.now().isoformat()}
-
-            # Phase 3: Report Generation with Streaming
-            if database_result and research_result:
+            print(f"🔍 All producers finished. Final outputs: {list(agent_final_outputs.keys())}")
+            
+            # Phase 3: Report Generation with results from parallel agents
+            if agent_final_outputs:
                 yield {
                     "type": "agent_start",
                     "agent": "ReportAgent",
@@ -1078,7 +959,23 @@ class StreamingFinanceSystem(FinanceSystem):
                     "timestamp": datetime.now().isoformat()
                 }
                 
-                combined_input = f"Database Results: {database_result.final_output}\n\nResearch Results: {research_result.final_output}\n\nOriginal Query: {query}"
+                # Build combined input with available results
+                combined_parts = []
+                
+                if "DatabaseAgent" in agent_final_outputs:
+                    combined_parts.append(f"Database Results: {agent_final_outputs['DatabaseAgent']}")
+                else:
+                    combined_parts.append("Database Results: Not available due to error")
+                
+                if "ResearchAgent" in agent_final_outputs:
+                    combined_parts.append(f"Research Results: {agent_final_outputs['ResearchAgent']}")
+                else:
+                    combined_parts.append("Research Results: Not available due to error")
+                
+                combined_parts.append(f"Original Query: {query}")
+                combined_input = "\n\n".join(combined_parts)
+                
+                print(f"🔍 Combined Input for Report Agent: {combined_input[:100]}...")
                 
                 final_report_content = ""
                 # Stream the final report generation
@@ -1090,31 +987,29 @@ class StreamingFinanceSystem(FinanceSystem):
                 ):
                     if report_event.get("type") == "content_delta":
                         final_report_content += report_event.get("delta", "")
+                    elif report_event.get("type") == "final_response":
+                        final_report_content = report_event.get("content", final_report_content)
                     yield report_event
-                    
-                if session_manager:
+                
+                # Store final response in session history
+                if session_manager and final_report_content:
                     await session_manager.add_items([{"role": "assistant", "content": final_report_content}])
                 
-                # Send final response event
-                yield {
-                    "type": "final_response",
-                    "agent": "ReportAgent",
-                    "content": final_report_content,
-                    "timestamp": datetime.now().isoformat(),
-                    "is_finance_related": True
-                }
             else:
-                error_content = "Unable to gather complete information for your finance query."
+                # No agents succeeded
+                error_content = "Unable to gather any information for your finance query due to system errors."
                 
                 yield {
                     "type": "error",
                     "content": error_content,
                     "timestamp": datetime.now().isoformat(),
-                    "is_finance_related": True
+                    "is_finance_related": True,
+                    "error_type": "AllAgentsFailed"
                 }
                 
         except Exception as e:
             error_content = f"Error in streaming process: {str(e)}"
+            print(f"❌ Error in streaming process: {e}")
             
             yield {
                 "type": "error",
@@ -1122,68 +1017,9 @@ class StreamingFinanceSystem(FinanceSystem):
                 "timestamp": datetime.now().isoformat(),
                 "error_type": type(e).__name__
             }
-
-
-    # Helper function to extract tool calls from raw responses
-    def extract_tool_calls_from_raw_responses(raw_responses, agent_name: str):
-        """Extract tool calls from raw agent responses"""
-        tool_calls = []
-        
-        if not raw_responses:
-            return tool_calls
-            
-        for response in raw_responses:
-            if hasattr(response, 'output') and response.output:
-                for output_item in response.output:
-                    tool_call_info = None
-                    
-                    # Handle different types of tool calls
-                    if hasattr(output_item, 'type'):
-                        if output_item.type == 'function_call':
-                            tool_call_info = {
-                                "type": "tool_info",
-                                "agent": agent_name,
-                                "tool_name": getattr(output_item, 'name', 'Unknown Tool'),
-                                "input": json.loads(getattr(output_item, 'arguments', '{}')) if hasattr(output_item, 'arguments') else {},
-                                "output": "Function executed successfully",
-                                "timestamp": datetime.now().isoformat()
-                            }
-                        
-                        elif output_item.type == 'web_search_call':
-                            query = ""
-                            if hasattr(output_item, 'action') and hasattr(output_item.action, 'query'):
-                                query = output_item.action.query
-                                
-                            tool_call_info = {
-                                "type": "tool_info",
-                                "agent": agent_name,
-                                "tool_name": "Web Search",
-                                "input": {"query": query},
-                                "output": "Web search completed",
-                                "timestamp": datetime.now().isoformat()
-                            }
-                    
-                    if tool_call_info:
-                        tool_calls.append(tool_call_info)
-        
-        return tool_calls
-    
-    async def _run_agent_with_streaming(self, agent, agent_name: str, input_text: str, context):
-        """Run an agent and return the result (for parallel execution)"""
-        try:
-            result = await self.runner.run(
-                agent,
-                input_text,
-                context=context,
-                session=None
-            )
-            return result
-        except Exception as e:
-            print(f"Error in {agent_name}: {e}")
-            raise
     
     async def _stream_agent_response(self, agent, agent_name: str, input_text: str, context):
-        """Stream response from a single agent"""
+        """Stream response from a single agent (for report agent)"""
         try:
             # Use streaming runner
             result = self.runner.run_streamed(agent, input_text, session=None)
@@ -1204,7 +1040,7 @@ class StreamingFinanceSystem(FinanceSystem):
                                 "delta": event.data.delta,
                                 "timestamp": datetime.now().isoformat()
                             }
-                            await asyncio.sleep(0.01)
+                            await asyncio.sleep(0.01)  # Small delay for better UX
                     
                     # Handle tool calls
                     elif event_type == "run_item_stream_event":
@@ -1249,7 +1085,6 @@ class StreamingFinanceSystem(FinanceSystem):
 
 
 
-
 finance_system = FinanceSystem()
 streaming_finance_system = StreamingFinanceSystem()
 
@@ -1263,7 +1098,6 @@ async def main():
     print("  'clear' - Clear conversation history for current session")
     print("  'history' - View conversation history")
     print("  'history N' - View last N messages")
-    print("  'test' - Test MCP connection")
     print("  'mcp on/off' - Enable/disable MCP")
     print("  'limit N' - Set message limit")
     print("  'exit/quit/q' - Exit")
@@ -1303,19 +1137,7 @@ async def main():
                     else:
                         print("No conversation history found for this session.\n")
                     continue
-                if user_input.lower() == "test":
-                    mcp_instance = await get_mcp_server()
-                    if mcp_instance:
-                        await check_mcp_tools(mcp_instance)
-                    continue
-                if user_input.lower() == "mcp on":
-                    set_mcp_enabled(True)
-                    print("✅ MCP enabled")
-                    continue
-                if user_input.lower() == "mcp off":
-                    set_mcp_enabled(False)
-                    print("❌ MCP disabled")
-                    continue
+
                 if user_input.lower().startswith("limit "):
                     try:
                         limit = int(user_input.split()[1])

@@ -3,7 +3,17 @@
 import { useState, useEffect, useRef } from 'react';
 import { Send, Bot, User, Loader2, MessageCircle, ArrowDown } from 'lucide-react';
 import { fetchEventSource } from '@microsoft/fetch-event-source';
-import { ToolCallDisplay, EnhancedMessageDisplay } from './tool-display';
+import { ToolCallDisplay, EnhancedMessageDisplay, ParallelAgentDisplay } from './tool-display';
+import { 
+  Message, StreamEvent, 
+  LogEvent, AgentStream, 
+  ToolInfoEvent, ContentDeltaEvent, 
+  FinalResponseEvent, AgentCompleteEvent, 
+  AgentStartEvent, ToolStartEvent, 
+  ToolCompleteEvent, ErrorEvent, 
+  ParallelStartEvent, SessionCreatedEvent, 
+  StreamCompleteEvent
+} from '../lib/types';
 
 const Input = ({ className, ...props }: React.InputHTMLAttributes<HTMLInputElement> & { className?: string }) => (
   <input 
@@ -38,52 +48,7 @@ const Button = ({ className, variant = "default", size = "default", ...props }: 
   );
 };
 
-// Updated type definitions
-interface BaseEvent {
-  timestamp: string;
-}
 
-interface AgentStartEvent extends BaseEvent { type: 'agent_start'; agent: string; content: string; }
-interface AgentCompleteEvent extends BaseEvent { type: 'agent_complete'; agent: string; content: string; }
-interface ParallelStartEvent extends BaseEvent { type: 'parallel_start'; agents: string[]; content: string; agent: string; }
-interface ToolStartEvent extends BaseEvent { type: 'tool_start'; agent: string; tool: string; content: string; }
-interface ToolCompleteEvent extends BaseEvent { type: 'tool_complete'; agent: string; content: string; }
-interface ErrorEvent extends BaseEvent { type: 'error' | 'agent_error'; content: string; agent: string; }
-interface ContentDeltaEvent extends BaseEvent { type: 'content_delta'; agent: string; delta: string; }
-interface FinalResponseEvent extends BaseEvent { type: 'final_response'; agent: string; content: string; }
-interface ToolInfoEvent extends BaseEvent {
-  type: 'tool_info';
-  agent: string;
-  tool_name: string;
-  input: any;
-  output: string;
-}
-interface SessionCreatedEvent extends BaseEvent { type: 'session_created'; session_id: string; }
-interface StreamCompleteEvent extends BaseEvent { type: 'stream_complete'; content: string; }
-
-type StreamEvent =
-  | AgentStartEvent
-  | AgentCompleteEvent
-  | ParallelStartEvent
-  | ToolStartEvent
-  | ToolCompleteEvent
-  | ErrorEvent
-  | ContentDeltaEvent
-  | FinalResponseEvent
-  | ToolInfoEvent
-  | SessionCreatedEvent
-  | StreamCompleteEvent;
-
-type LogEvent = AgentStartEvent | AgentCompleteEvent | ParallelStartEvent | ToolStartEvent | ToolCompleteEvent | ErrorEvent;
-
-interface Message {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  timestamp: string;
-  stream_logs?: LogEvent[];
-  completed_tools?: ToolInfoEvent[];
-}
 
 interface StreamingFinanceChatProps {
   sessionId?: string | null;
@@ -96,6 +61,16 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(sessionId || null);
   const [showScrollButton, setShowScrollButton] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
+  
+  // New state for tracking parallel streaming
+  const [isParallelStreaming, setIsParallelStreaming] = useState(false);
+  // Track if ReportAgent streaming is active and content collected
+  const [isReportStreaming, setIsReportStreaming] = useState(false);
+  // UI toggles for sections
+  const [showParallel, setShowParallel] = useState(true);
+  const [showReport, setShowReport] = useState(true);
+  const [showSteps, setShowSteps] = useState(true);
+  
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const isLoadingRef = useRef(false);
@@ -150,14 +125,15 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
           content: msg.content,
           timestamp: msg.timestamp,
           completed_tools: msg.completed_tools || [],
-          stream_logs: msg.stream_logs || []
+          stream_logs: msg.stream_logs || [],
+          agent_streams: msg.agent_streams || {},
+          is_parallel: msg.is_parallel || false
         }));
         setMessages(loadedMessages);
       }
     } catch (error) {
       console.warn('Failed to load session messages:', error);
       setApiError('Unable to load previous messages - backend not available');
-      // Start with empty messages for new session
       setMessages([]);
     }
   };
@@ -171,6 +147,8 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
     isLoadingRef.current = true;
     setIsLoading(true);
     setApiError(null);
+    setIsParallelStreaming(false);
+    setIsReportStreaming(false);
     
     const userMessage: Message = {
       id: `user_${Date.now()}`,
@@ -189,7 +167,9 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
       content: '',
       timestamp: new Date().toISOString(),
       stream_logs: [],
-      completed_tools: []
+      completed_tools: [],
+      agent_streams: {},
+      is_parallel: false
     }]);
 
     const API_URL = 'http://localhost:8001/chat/stream';
@@ -225,46 +205,142 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
             return;
           }
 
+          // Handle parallel start event
+          if (streamEvent.type === 'parallel_start') {
+            console.log('=== PARALLEL STREAMING STARTED ===');
+            setIsParallelStreaming(true);
+            setShowParallel(true); // ensure visible when parallel starts
+            
+            setMessages(prevMessages => prevMessages.map(msg => {
+              if (msg.id === assistantMessageId) {
+                return {
+                  ...msg,
+                  is_parallel: true,
+                  stream_logs: [...(msg.stream_logs || []), streamEvent]
+                };
+              }
+              return msg;
+            }));
+            return;
+          }
+
           if (streamEvent.type === 'tool_info') {
             console.log('=== TOOL_INFO EVENT RECEIVED ===');
             console.log('Tool event:', streamEvent);
             console.log('Agent:', streamEvent.agent);
             console.log('Tool name:', streamEvent.tool_name);
-            console.log('Tool input:', streamEvent.input);
-            console.log('Tool output:', streamEvent.output);
-            console.log('================================');
           }
 
           setMessages(prevMessages => prevMessages.map(msg => {
             if (msg.id === assistantMessageId) {
-              const updatedMsg = { ...msg };
-                                    
-              switch (streamEvent.type) {
+              const updatedMsg = { ...msg } as Message & { agent_streams: Record<string, AgentStream> };
+              
+              // Handle agent-specific events
+              if ('agent' in streamEvent && streamEvent.agent) {
+                const agentName = streamEvent.agent;
+                
+                // Initialize agent stream if it doesn't exist
+                if (!updatedMsg.agent_streams) {
+                  updatedMsg.agent_streams = {} as Record<string, AgentStream>;
+                }
+                
+                if (!updatedMsg.agent_streams[agentName]) {
+                  updatedMsg.agent_streams[agentName] = {
+                    id: agentName,
+                    content: '',
+                    status: 'idle',
+                    tools: [],
+                    logs: []
+                  } as AgentStream;
+                }
+                
+                const agentStream = updatedMsg.agent_streams[agentName];
+                
+                // Update agent stream based on event type
+                switch (streamEvent.type) {
+                  case 'agent_start':
+                    agentStream.status = 'running';
+                    agentStream.startTime = (streamEvent as AgentStartEvent).timestamp;
+                    agentStream.content = (streamEvent as AgentStartEvent).content || '';
+                    agentStream.logs.push(streamEvent as AgentStartEvent);
+                    // ReportAgent section begins
+                    if (agentName === 'ReportAgent') {
+                      setIsReportStreaming(true);
+                      setShowReport(true); // ensure visible when report starts
+                    }
+                    break;
+                    
+                  case 'content_delta':
+                    // Route all deltas to the specific agent section only
+                    agentStream.content += (streamEvent as ContentDeltaEvent).delta || '';
+                    break;
+                    
+                  case 'agent_complete':
+                    agentStream.status = 'completed';
+                    agentStream.endTime = (streamEvent as AgentCompleteEvent).timestamp;
+                    if ((streamEvent as AgentCompleteEvent).final_output) {
+                      agentStream.content = (streamEvent as AgentCompleteEvent).final_output as string;
+                    } else if ((streamEvent as AgentCompleteEvent).content) {
+                      agentStream.content = (streamEvent as AgentCompleteEvent).content as string;
+                    }
+                    agentStream.logs.push(streamEvent as AgentCompleteEvent);
+                    break;
+                    
+                  case 'agent_error':
+                    agentStream.status = 'error';
+                    agentStream.content = (streamEvent as ErrorEvent).content || 'An error occurred';
+                    agentStream.endTime = (streamEvent as ErrorEvent).timestamp;
+                    agentStream.logs.push(streamEvent as ErrorEvent);
+                    // If ReportAgent errored, stop its dedicated section but keep others
+                    if (agentName === 'ReportAgent') setIsReportStreaming(false);
+                    break;
+                    
+                  case 'tool_info':
+                    agentStream.tools.push(streamEvent as ToolInfoEvent);
+                    break;
+                    
+                  case 'tool_start':
+                  case 'tool_complete':
+                    agentStream.logs.push(streamEvent as ToolStartEvent | ToolCompleteEvent);
+                    break;
+                }
+              }
+              
+              // Handle global message updates (Current steps + final wiring)
+              switch (streamEvent.type as any) {
                 case 'tool_info':
-                  console.log('Adding tool to message, current completed_tools:', updatedMsg.completed_tools);
-                  updatedMsg.completed_tools = [...(updatedMsg.completed_tools || []), streamEvent];
-                  console.log('Updated completed_tools:', updatedMsg.completed_tools);
+                  updatedMsg.completed_tools = [...(updatedMsg.completed_tools || []), streamEvent as ToolInfoEvent];
                   break;
+                  
                 case 'agent_start':
                 case 'agent_complete':
-                case 'parallel_start':
+                case 'parallel_start': // treat as a log event
                 case 'tool_start':
                 case 'tool_complete':
                 case 'agent_error':
                 case 'error':
-                  updatedMsg.stream_logs = [...(updatedMsg.stream_logs || []), streamEvent];
+                  updatedMsg.stream_logs = [...(updatedMsg.stream_logs || []), streamEvent as unknown as LogEvent];
                   break;
-                                            
+                  
                 case 'content_delta':
-                  updatedMsg.content += cleanStreamContent(streamEvent.delta || '');
+                  // Only update main content live for ReportAgent
+                  if ((streamEvent as ContentDeltaEvent).agent === 'ReportAgent') {
+                    updatedMsg.content += cleanStreamContent((streamEvent as ContentDeltaEvent).delta || '');
+                  }
                   break;
+                  
                 case 'final_response':
-                  updatedMsg.content = cleanStreamContent(streamEvent.content);
+                  // End parallel/report streaming, commit final content
+                  setIsParallelStreaming(false);
+                  setIsReportStreaming(false);
+                  updatedMsg.content = cleanStreamContent((streamEvent as FinalResponseEvent).content);
                   break;
-                                            
+                  
                 case 'stream_complete':
                   isLoadingRef.current = false;
                   setIsLoading(false);
+                  setIsParallelStreaming(false);
+                  setIsReportStreaming(false);
                   break;
               }
                                     
@@ -277,11 +353,15 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
           console.log("Stream closed.");
           isLoadingRef.current = false;
           setIsLoading(false);
+          setIsParallelStreaming(false);
+          setIsReportStreaming(false);
         },
         onerror(err) {
           console.error("Stream error:", err);
           isLoadingRef.current = false;
           setIsLoading(false);
+          setIsParallelStreaming(false);
+          setIsReportStreaming(false);
           setApiError('Streaming failed - backend not available');
           setMessages(prev => prev.map(msg =>
             msg.id === assistantMessageId
@@ -294,6 +374,8 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
       console.error("Failed to start stream:", error);
       isLoadingRef.current = false;
       setIsLoading(false);
+      setIsParallelStreaming(false);
+      setIsReportStreaming(false);
       setApiError('Failed to connect to AI service');
       setMessages(prev => prev.map(msg =>
         msg.id === assistantMessageId
@@ -346,7 +428,9 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
           <div>
             <h1 className="text-sm font-medium">Finance Assistant</h1>
             <p className="text-xs text-gray-500">
-              {apiError ? 'Offline mode - backend unavailable' : 'AI-powered financial analysis'}
+              {apiError ? 'Offline mode - backend unavailable' : 
+               isParallelStreaming ? 'Processing with multiple agents...' :
+               'AI-powered financial analysis'}
             </p>
           </div>
         </div>
@@ -378,7 +462,7 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
           </div>
         )}
 
-        <div className="max-w-3xl mx-auto space-y-8">
+        <div className="max-w-6xl mx-auto space-y-8">
           {messages.map((message, index) => (
             <div 
               key={message.id} 
@@ -390,17 +474,69 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
                   <Bot className="h-4 w-4 text-white dark:text-gray-900" />
                 </div>
               )}
-                        
-              <div className={`max-w-[80%] ${message.role === 'user' ? 'order-last' : ''}`}>
+              
+              <div className={`max-w-[90%] ${message.role === 'user' ? 'order-last' : ''}`}>
                 <div className={`p-4 rounded-2xl transition-all duration-200 ${
                   message.role === 'user' 
                     ? 'bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900' 
                     : 'bg-gray-50 dark:bg-gray-900 border border-gray-100 dark:border-gray-800'
                 }`}>
-                  <EnhancedMessageDisplay
-                    message={message}
-                    isLoading={isLoading && message.id.startsWith('assistant') && messages[messages.length - 1].id === message.id}
-                  />
+                  {/* Section Controls */}
+                  {message.role === 'assistant' && (
+                    <div className="flex flex-wrap gap-2 mb-4">
+                      {message.is_parallel && (
+                        <Button size="sm" variant="ghost" onClick={() => setShowParallel(v => !v)}>
+                          {showParallel ? 'Hide' : 'Show'} Parallel Agents
+                        </Button>
+                      )}
+                      {message.agent_streams && message.agent_streams['ReportAgent'] && (
+                        <Button size="sm" variant="ghost" onClick={() => setShowReport(v => !v)}>
+                          {showReport ? 'Hide' : 'Show'} Report Agent
+                        </Button>
+                      )}
+                      <Button size="sm" variant="ghost" onClick={() => setShowSteps(v => !v)}>
+                        {showSteps ? 'Hide' : 'Show'} Current Steps
+                      </Button>
+                    </div>
+                  )}
+
+                  {/* Parallel agent streams (DB + Research) side by side */}
+                  {message.is_parallel && message.agent_streams && Object.keys(message.agent_streams).length > 0 && isParallelStreaming && showParallel && (
+                    <div className="mb-6">
+                      <div className="flex items-center justify-between mb-2">
+                        <div className="text-sm font-medium text-gray-600 dark:text-gray-400">
+                          Multiple agents working in parallel...
+                        </div>
+                      </div>
+                      <ParallelAgentDisplay 
+                        agentStreams={Object.fromEntries(Object.entries(message.agent_streams || {}).filter(([k]) => k === 'DatabaseAgent' || k === 'ResearchAgent'))}
+                        isStreaming={isParallelStreaming}
+                      />
+                    </div>
+                  )}
+
+                  {/* Dedicated ReportAgent streaming section below parallel grid */}
+                  {message.agent_streams && message.agent_streams['ReportAgent'] && showReport && (
+                    <div className="mb-6">
+                      <div className="flex items-center justify-between mb-2">
+                        <div className="text-sm font-medium text-gray-600 dark:text-gray-400">
+                          Final report generation
+                        </div>
+                      </div>
+                      <ParallelAgentDisplay 
+                        agentStreams={{ ReportAgent: message.agent_streams['ReportAgent'] }}
+                        isStreaming={isReportStreaming}
+                      />
+                    </div>
+                  )}
+                  
+                  {/* Current steps + global tools + final answer */}
+                  <div className={showSteps ? '' : 'hidden'}>
+                    <EnhancedMessageDisplay
+                      message={message}
+                      isLoading={isLoading && message.id.startsWith('assistant') && messages[messages.length - 1].id === message.id}
+                    />
+                  </div>
                 </div>
                 <div className={`text-xs text-gray-400 mt-2 ${message.role === 'user' ? 'text-right' : 'text-left'}`}>
                   {new Date(message.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -430,14 +566,16 @@ export default function StreamingFinanceChat({ sessionId }: StreamingFinanceChat
 
       {/* Input Area */}
       <div className="border-t border-gray-100 dark:border-gray-900 px-6 py-6">
-        <div className="max-w-3xl mx-auto">
+        <div className="max-w-6xl mx-auto">
           <div className="flex items-end gap-4">
             <div className="flex-1">
               <Input
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyPress={handleKeyPress}
-                placeholder={apiError ? "Type a message (offline mode)..." : "Ask about markets, stocks, or trends..."}
+                placeholder={apiError ? "Type a message (offline mode)..." : 
+                           isParallelStreaming ? "Agents are processing..." :
+                           "Ask about markets, stocks, or trends..."}
                 disabled={isLoading}
               />
             </div>
